@@ -11,6 +11,7 @@ const sync = require('./sync');
 const ssh = require('./ssh');
 const inspect = require('./inspect');
 const probe = require('./probe');
+const rules = require('./rules');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const PORT = Number(process.env.PORT || 8787);
@@ -307,6 +308,47 @@ route('PUT', '/api/groups/:id', async (req, res, p) => {
       b.vars !== undefined ? JSON.stringify(b.vars) : g.vars,
       b.sync_interval ?? g.sync_interval, (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : g.auto_sync), now(), p.id);
   json(res, 200, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id)));
+});
+
+/**
+ * 解析一段 HAProxy 配置文本，返回可视化规则表。
+ * 不需要入库，纯函数调用；传入 template 或 content 均可。
+ */
+route('POST', '/api/rules/parse', async (req, res) => {
+  const b = await readBody(req);
+  const content = String(b.content != null ? b.content : (b.template != null ? b.template : ''));
+  if (!content.trim()) return json(res, 400, { error: 'content required' });
+  try {
+    const p = rules.parse(content);
+    json(res, 200, {
+      rules: p.rules,
+      summary: {
+        frontends: p.frontends.map(f => ({ name: f.name, mode: f.mode, default_backend: f.default_backend })),
+        backends: Array.from(p.backends.values()).map(bk => ({ name: bk.name, mode: bk.mode, servers: bk.servers.length })),
+        warnings: p.warnings,
+        has_resolvers: p.hasResolvers,
+      },
+    });
+  } catch (e) {
+    json(res, 400, { error: 'parse failed: ' + e.message });
+  }
+});
+
+/**
+ * 根据规则表生成 HAProxy 配置文本（外科手术式改写，原文其余部分保持不变）。
+ */
+route('POST', '/api/rules/render', async (req, res) => {
+  const b = await readBody(req);
+  const content = String(b.content != null ? b.content : (b.template != null ? b.template : ''));
+  if (!content.trim()) return json(res, 400, { error: 'content required' });
+  if (!Array.isArray(b.rules)) return json(res, 400, { error: 'rules array required' });
+  try {
+    const out = rules.render(content, b.rules);
+    const back = rules.parse(out);
+    json(res, 200, { content: out, warnings: back.warnings, rule_count: back.rules.length });
+  } catch (e) {
+    json(res, 400, { error: 'render failed: ' + e.message });
+  }
 });
 
 route('DELETE', '/api/groups/:id', (req, res, p) => {

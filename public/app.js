@@ -247,6 +247,171 @@ function viewLogs() {
 
 function bindView() {}
 
+/* ============================================================================
+ * HAProxy 转发规则 —— 可视化编辑器
+ * 表格中每一行对应一条转发规则：域名 -> 后端 IP/域名 : 端口
+ * ========================================================================== */
+
+const VIZ = { rules: [], summary: null, mode: 'code', loaded: false };
+
+function vizSlug(domain) {
+  return String(domain || '').replace(/^\*\./, '').replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '').toLowerCase() || 'rule';
+}
+
+function vizFeOptions(selected) {
+  const fes = (VIZ.summary && VIZ.summary.frontends) || [];
+  if (!fes.length) {
+    const v = selected || '';
+    return `<option value="${esc(v)}">${esc(v || '-')}</option>`;
+  }
+  const list = fes.map(f => ({ name: f.name, mode: f.mode }));
+  if (selected && !list.some(f => f.name === selected)) list.unshift({ name: selected, mode: '' });
+  return list.map(f =>
+    `<option value="${esc(f.name)}" ${f.name === selected ? 'selected' : ''}>${esc(f.name)}${f.mode ? ' (' + esc(f.mode) + ')' : ''}</option>`
+  ).join('');
+}
+
+/** 一行规则的 HTML */
+function vizRowHtml(r, idx) {
+  const domains = String(r.domain || '').split(/\s+/).filter(Boolean);
+  const dmain = domains[0] || '';
+  const dextra = domains.slice(1).join(' ');
+  return `<tr data-idx="${idx}" class="${r.enabled === false ? 'viz-off' : ''}">
+    <td class="vc"><input type="checkbox" data-k="enabled" ${r.enabled === false ? '' : 'checked'}></td>
+    <td class="vd"><input type="text" data-k="domain" value="${esc(dmain)}" placeholder="example.com">
+      ${dextra ? `<div class="hint">另外匹配：${esc(dextra)}</div>` : ''}</td>
+    <td class="vc"><select data-k="mode">
+        <option value="tcp" ${r.mode === 'http' ? '' : 'selected'}>TCP/SNI</option>
+        <option value="http" ${r.mode === 'http' ? 'selected' : ''}>HTTP/Host</option>
+      </select></td>
+    <td class="vc"><select data-k="frontend">${vizFeOptions(r.frontend)}</select></td>
+    <td class="vd"><input type="text" data-k="host" value="${esc(r.host || '')}" placeholder="1.2.3.4 或 后端域名"></td>
+    <td class="vc vp"><input type="text" data-k="port" value="${esc(r.port || '')}" placeholder="443"></td>
+    <td class="vc">
+      <button type="button" class="icon" data-act="up" title="上移">&uarr;</button>
+      <button type="button" class="icon" data-act="down" title="下移">&darr;</button>
+      <button type="button" class="icon danger" data-act="del" title="删除">&times;</button>
+    </td>
+  </tr>`;
+}
+
+function vizRenderTable(m) {
+  const box = m.querySelector('#g-viz-body');
+  if (!box) return;
+  if (!VIZ.rules.length) {
+    box.innerHTML = '<div class="empty">当前配置里没有识别到转发规则。<br>点「新增规则」手动添加；或在代码模式里写好 acl / use_backend 后切回来。</div>';
+  } else {
+    const head = '<thead><tr><th class="c-en">启用</th><th class="c-dom">域名</th><th class="c-mode">匹配</th><th class="c-fe">前端</th><th class="c-host">后端地址</th><th class="c-port">端口</th><th class="c-act"></th></tr></thead>';
+    box.innerHTML = '<table class="viz-table">' + head + '<tbody>' + VIZ.rules.map(vizRowHtml).join('') + '</tbody></table>';
+  }
+  const w = m.querySelector('#g-viz-warn');
+  if (w) {
+    const warn = (VIZ.summary && VIZ.summary.warnings) || [];
+    w.innerHTML = warn.length
+      ? '<div class="warn-box">解析提示：<br>' + warn.map(x => '• ' + esc(x)).join('<br>') + '</div>'
+      : '';
+  }
+}
+
+/** 单元格改动 -> 写回规则对象 */
+function vizSyncRow(tr) {
+  const r = VIZ.rules[+tr.dataset.idx];
+  if (!r) return;
+  tr.querySelectorAll('[data-k]').forEach(el => {
+    const k = el.dataset.k;
+    if (k === 'enabled') { r.enabled = el.checked; tr.classList.toggle('viz-off', !el.checked); return; }
+    if (k === 'domain') { r.domain = el.value.trim(); return; }
+    if (k === 'mode') { r.mode = el.value; return; }
+    if (k === 'frontend') { r.frontend = el.value; return; }
+    if (k === 'host') {
+      let v = el.value.trim();
+      const i = v.lastIndexOf(':');
+      if (v && i > 0 && /^\d+$/.test(v.slice(i + 1))) {
+        if (!r.port) r.port = v.slice(i + 1);
+        v = v.slice(0, i);
+      }
+      r.host = v;
+      return;
+    }
+    if (k === 'port') { r.port = el.value.trim(); return; }
+  });
+}
+
+/** 解析当前代码文本 -> 规则表 */
+async function vizParse(m) {
+  const content = m.querySelector('#g-template').value;
+  try {
+    const res = await apiPost('/api/rules/parse', { content });
+    VIZ.rules = res.rules || [];
+    VIZ.summary = res.summary || null;
+    VIZ.loaded = true;
+    vizRenderTable(m);
+    return true;
+  } catch (e) {
+    toast('解析失败：' + e.message, 'err');
+    return false;
+  }
+}
+
+/** 规则表 -> 配置文本 */
+async function vizRender(m) {
+  const content = m.querySelector('#g-template').value;
+  try {
+    const res = await apiPost('/api/rules/render', { content, rules: VIZ.rules });
+    m.querySelector('#g-template').value = res.content;
+    const w = m.querySelector('#g-viz-warn');
+    if (w && res.warnings && res.warnings.length) {
+      w.innerHTML = '<div class="warn-box">生成后提示：<br>' + res.warnings.map(x => '• ' + esc(x)).join('<br>') + '</div>';
+    }
+    return true;
+  } catch (e) {
+    toast('生成失败：' + e.message, 'err');
+    return false;
+  }
+}
+
+/** 切换代码 / 可视化 视图 */
+async function vizSwitch(m, mode) {
+  const bc = m.querySelector('#g-code');
+  const bv = m.querySelector('#g-vizbtn');
+  const vz = m.querySelector('#g-viz');
+  if (mode === 'viz') {
+    const ok = await vizParse(m);
+    if (!ok) return;
+    bc.style.display = 'none'; vz.style.display = '';
+    bv.classList.add('active'); bc.classList.remove('active');
+    VIZ.mode = 'viz';
+  } else {
+    if (VIZ.mode === 'viz' && VIZ.loaded) {
+      const ok = await vizRender(m);
+      if (!ok) return;
+    }
+    vz.style.display = 'none'; bc.style.display = '';
+    bc.classList.add('active'); bv.classList.remove('active');
+    VIZ.mode = 'code';
+  }
+}
+
+/** 新增一条空规则 */
+function vizAddRule(m) {
+  const fe = (VIZ.summary && VIZ.summary.frontends && VIZ.summary.frontends[0]) || {};
+  VIZ.rules.push({
+    id: 'new-' + Date.now() + '-' + VIZ.rules.length,
+    frontend: fe.name || 'fe_tls_443',
+    mode: fe.mode === 'http' ? 'http' : 'tcp',
+    domain: '', host: '', port: '', backend: '', enabled: true,
+  });
+  vizRenderTable(m);
+  const rows = m.querySelectorAll('#g-viz-body tr');
+  const last = rows[rows.length - 1];
+  if (last) {
+    last.scrollIntoView({ block: 'nearest' });
+    const i = last.querySelector('[data-k="domain"]');
+    if (i) i.focus();
+  }
+}
+
 /* ============ actions ============ */
 window.openGroup = function (id) {
   const g = state.groups.find(x => x.id === id);
@@ -264,15 +429,101 @@ window.openGroup = function (id) {
 
 window.editGroup = function (id) {
   const g = id ? state.groups.find(x => x.id === id) : null;
+  // 重置可视化状态（每次打开重新解析）
+  VIZ.rules = []; VIZ.summary = null; VIZ.loaded = false; VIZ.mode = 'code';
   const m = openModal(g ? '编辑分组' : '新建分组', `
     <div class="field"><label>名称 *</label><input id="g-name" value="${esc(g?.name || '')}" placeholder="例如：生产环境-华东"></div>
     <div class="field"><label>描述</label><input id="g-desc" value="${esc(g?.description || '')}"></div>
     <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
-    <div class="field"><label>HAProxy 配置模板</label>
-      <textarea id="g-template" rows="16" placeholder="global&#10;    daemon&#10;    maxconn 20000&#10;&#10;defaults&#10;    mode http&#10;    timeout connect 5s">${esc(g?.template || DEFAULT_TEMPLATE)}</textarea>
-      <div class="hint">支持 {{ var }}、{{#if x}}…{{/if}}、{{#each list}}…{{/each}}。可用变量：server.name / server.host / group.name / 以及上面定义的组变量。</div>
+    <div class="field">
+      <label>HAProxy 配置模板</label>
+      <div class="viz-tabs">
+        <button type="button" class="vtab active" id="g-codebtn">代码编辑</button>
+        <button type="button" class="vtab" id="g-vizbtn">可视化编辑</button>
+      </div>
+      <div id="g-code">
+        <textarea id="g-template" rows="16" placeholder="global&#10;    daemon&#10;    maxconn 20000&#10;&#10;defaults&#10;    mode http&#10;    timeout connect 5s">${esc(g?.template || DEFAULT_TEMPLATE)}</textarea>
+        <div class="hint">支持 {{ var }}、{{#if x}}…{{/if}}、{{#each list}}…{{/each}}。可用变量：server.name / server.host / group.name / 以及上面定义的组变量。</div>
+      </div>
+      <div id="g-viz" style="display:none">
+        <div class="viz-toolbar">
+          <button type="button" class="btn sm" id="g-viz-add">＋ 新增规则</button>
+          <span class="hint" id="g-viz-count"></span>
+        </div>
+        <div id="g-viz-body"></div>
+        <div id="g-viz-warn"></div>
+        <div class="hint">可视化模式下修改后保存，配置会以「外科手术式」方式改写：只重写 acl / use_backend / server 行，其余内容原样保留。</div>
+      </div>
     </div>
   `, `<button class="btn" data-close>取消</button><button class="btn primary" id="g-save">保存</button>`);
+
+  const codeBtn = m.querySelector('#g-codebtn');
+  const vizBtn = m.querySelector('#g-vizbtn');
+  const codeBox = m.querySelector('#g-code');
+  const vizBox = m.querySelector('#g-viz');
+
+  const setMode = async (mode) => {
+    if (mode === 'viz') {
+      const ok = await vizParse(m);
+      if (!ok) return;
+      updateCount();
+      codeBox.style.display = 'none'; vizBox.style.display = '';
+      vizBtn.classList.add('active'); codeBtn.classList.remove('active');
+      VIZ.mode = 'viz';
+    } else {
+      if (VIZ.mode === 'viz' && VIZ.loaded) {
+        const ok = await vizRender(m);
+        if (!ok) return;
+      }
+      vizBox.style.display = 'none'; codeBox.style.display = '';
+      codeBtn.classList.add('active'); vizBtn.classList.remove('active');
+      VIZ.mode = 'code';
+    }
+  };
+  codeBtn.onclick = () => setMode('code');
+  vizBtn.onclick = () => setMode('viz');
+
+  // 可视化表格交互
+  const body = m.querySelector('#g-viz-body');
+  body.addEventListener('input', e => {
+    const tr = e.target.closest('tr');
+    if (!tr) return;
+    vizSyncRow(tr);
+    updateCount();
+  });
+  body.addEventListener('change', e => {
+    const tr = e.target.closest('tr');
+    if (!tr) return;
+    vizSyncRow(tr);
+    updateCount();
+  });
+  body.addEventListener('click', e => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const tr = btn.closest('tr');
+    if (!tr) return;
+    const idx = +tr.dataset.idx;
+    const act = btn.dataset.act;
+    if (act === 'del') {
+      VIZ.rules.splice(idx, 1);
+    } else if (act === 'up' && idx > 0) {
+      const t = VIZ.rules[idx - 1]; VIZ.rules[idx - 1] = VIZ.rules[idx]; VIZ.rules[idx] = t;
+    } else if (act === 'down' && idx < VIZ.rules.length - 1) {
+      const t = VIZ.rules[idx + 1]; VIZ.rules[idx + 1] = VIZ.rules[idx]; VIZ.rules[idx] = t;
+    }
+    vizRenderTable(m);
+    updateCount();
+  });
+
+  function updateCount() {
+    const c = m.querySelector('#g-viz-count');
+    if (c) {
+      const on = VIZ.rules.filter(r => r.enabled !== false).length;
+      c.textContent = VIZ.rules.length ? ('共 ' + VIZ.rules.length + ' 条规则，启用 ' + on + ' 条') : '';
+    }
+  }
+
+  m.querySelector('#g-viz-add').onclick = () => { vizAddRule(m); updateCount(); };
 
   m.querySelector('#g-save').onclick = async () => {
     const name = m.querySelector('#g-name').value.trim();
@@ -280,6 +531,11 @@ window.editGroup = function (id) {
     let vars = {};
     const vt = m.querySelector('#g-vars').value.trim();
     if (vt) { try { vars = JSON.parse(vt); } catch { return toast('组变量 JSON 格式错误', 'err'); } }
+    // 可视化模式下先回写配置文本
+    if (VIZ.mode === 'viz' && VIZ.loaded) {
+      const ok = await vizRender(m);
+      if (!ok) return;
+    }
     const payload = { name, description: m.querySelector('#g-desc').value, vars, template: m.querySelector('#g-template').value };
     try {
       if (g) await apiPut('/api/groups/' + g.id, payload); else await apiPost('/api/groups', payload);
