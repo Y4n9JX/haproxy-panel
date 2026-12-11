@@ -180,6 +180,7 @@ function parse(content) {
 
   const frontends = [];
   const rules = [];
+  const defaults = [];
 
   for (const s of secs) {
     if (s.keyword !== 'frontend') continue;
@@ -188,6 +189,8 @@ function parse(content) {
     const aclList = [];
     const uses = [];
     let defaultBackend = null;
+    let defaultLine = null;
+    let defaultCommented = false;
 
     for (let i = s.start + 1; i < s.end; i++) {
       const e = entries[i];
@@ -202,7 +205,7 @@ function parse(content) {
       m = e.code.match(/^use_backend\s+(\S+)(?:\s+if\s+(\S+))?/i);
       if (m) { uses.push({ backend: m[1], aclName: m[2], line: i, commented: e.commented }); continue; }
       m = e.code.match(/^default_backend\s+(\S+)/i);
-      if (m) defaultBackend = m[1];
+      if (m) { defaultBackend = m[1]; defaultLine = i; defaultCommented = e.commented; }
     }
 
     frontends.push({
@@ -210,8 +213,27 @@ function parse(content) {
       mode: fmode,
       section: s,
       default_backend: defaultBackend,
+      default_backend_line: defaultLine,
       acl_names: aclList.map((a) => a.name),
     });
+
+    // 默认回源（default_backend）—— 也作为一条可视化条目
+    if (defaultBackend) {
+      const dbe = backends.get(defaultBackend);
+      defaults.push({
+        id: s.name + '#default',
+        frontend: s.name,
+        backend: defaultBackend,
+        backendHeaderLine: dbe ? dbe.section.start : null,
+        mode: dbe ? dbe.mode : fmode,
+        defaultLine: defaultLine,
+        enabled: !defaultCommented,
+        servers: (dbe ? dbe.servers : []).map((sv) => ({
+          name: sv.name, host: sv.host, port: sv.port,
+          options: sv.options, line: sv.line,
+        })),
+      });
+    }
 
     const usedAcl = new Set();
     for (const u of uses) {
@@ -254,7 +276,7 @@ function parse(content) {
     }
   }
 
-  return { entries, secs, backends, frontends, rules, warnings, hasResolvers, indent, lines: entries.map((e) => e.raw) };
+  return { entries, secs, backends, frontends, rules, defaults, warnings, hasResolvers, indent, lines: entries.map((e) => e.raw) };
 }
 
 /**
@@ -262,11 +284,12 @@ function parse(content) {
  * @param {string} content 原配置文本
  * @param {Array}  rules   规则表
  */
-function render(content, rules) {
+function render(content, rules, defaults) {
   const p = parse(content);
   const entries = p.entries;
   const indent = p.indent;
   const newRules = Array.isArray(rules) ? rules : [];
+  const newDefaults = Array.isArray(defaults) ? defaults : null;
 
   // ---- 1. 把新规则与已有规则对应起来 ----
   const existing = p.rules.slice();
@@ -404,6 +427,89 @@ function render(content, rules) {
     for (let i = be.section.start; i < end; i++) edits.set(i, null);
   }
 
+  // ---- 3.5 默认回源（default_backend）改写 ----
+  if (newDefaults) {
+    // 用户在界面上删掉了某个默认回源 -> 移除对应 default_backend 行
+    for (const ex of p.defaults) {
+      if (!newDefaults.some((d) => d.id === ex.id)) {
+        if (ex.defaultLine !== null && ex.defaultLine !== undefined) {
+          edits.set(ex.defaultLine, null);
+        }
+      }
+    }
+    for (const d of newDefaults) {
+      const existing = p.defaults.find((x) => x.id === d.id) || null;
+      const feName = d.frontend || (existing ? existing.frontend : null);
+      const fe = p.frontends.find((f) => f.name === feName);
+      if (!fe) continue;
+
+      const enabled = d.enabled !== false;
+      const cm = enabled ? '' : '#';
+      const backend = String(d.backend || (existing ? existing.backend : '') || 'be_default').trim();
+      if (!backend) continue;
+
+      // ---- default_backend 行 ----
+      const defLine = existing ? existing.defaultLine : null;
+      const defText = cm + indent + 'default_backend ' + backend;
+      if (defLine !== null && defLine !== undefined) {
+        edits.set(defLine, defText);
+      } else {
+        const anchor = fe.section.end - 1;
+        (useInserts.get(anchor) || useInserts.set(anchor, []).get(anchor)).push(defText);
+      }
+
+      // ---- backend 块 ----
+      let be = p.backends.get(backend);
+      if (!be && existing) {
+        // 改了 backend 名：把原 backend 块整体改名
+        const oldBe = p.backends.get(existing.backend);
+        if (oldBe) {
+          edits.set(oldBe.section.start, 'backend ' + backend);
+          be = oldBe;
+          // backend 块内其它 server 行不受影响
+        }
+      }
+      if (!be) {
+        // 新建 backend 块
+        const block = [];
+        block.push('backend ' + backend);
+        block.push(indent + 'mode ' + (d.mode || fe.mode || 'tcp'));
+        if ((d.mode || fe.mode) === 'tcp') block.push(indent + 'option tcpka');
+        const dl = d.servers || [];
+        for (const sv of dl) {
+          const addr = sv.port ? sv.host + ':' + sv.port : sv.host;
+          block.push(indent + 'server ' + sv.name + ' ' + addr + (sv.options ? ' ' + sv.options : ''));
+        }
+        newBlocks.push({ backend, block });
+        continue;
+      }
+
+      // ---- server 行改写 ----
+      const want = Array.isArray(d.servers) ? d.servers : [];
+      if (!want.length) continue;
+      const cur = be.servers;
+      const usedCur = new Set();
+      const anchorAt = be.section.end - 1;
+
+      for (const sv of want) {
+        const idx = cur.findIndex((c, i) => !usedCur.has(i) && c.name === sv.name);
+        let target = null;
+        if (idx >= 0) { usedCur.add(idx); target = cur[idx]; }
+        const addr = sv.port ? sv.host + ':' + sv.port : sv.host;
+        const text = cm + indent + 'server ' + sv.name + ' ' + addr + (sv.options ? ' ' + sv.options : '');
+        if (target) {
+          edits.set(target.line, text);
+        } else {
+          (blockInserts.get(anchorAt) || blockInserts.set(anchorAt, []).get(anchorAt)).push(text);
+        }
+      }
+      // 被移除的 server 行
+      for (let i = 0; i < cur.length; i++) {
+        if (!usedCur.has(i)) edits.set(cur[i].line, null);
+      }
+    }
+  }
+
   // ---- 4. 输出 ----
   const out = [];
   for (let i = 0; i < entries.length; i++) {
@@ -437,6 +543,10 @@ function summarize(content) {
   return {
     frontends: p.frontends.map((f) => ({ name: f.name, mode: f.mode, default_backend: f.default_backend })),
     backends: Array.from(p.backends.values()).map((b) => ({ name: b.name, mode: b.mode, servers: b.servers.length })),
+    defaults: p.defaults.map((d) => ({
+      id: d.id, frontend: d.frontend, backend: d.backend, enabled: d.enabled,
+      mode: d.mode, serverCount: d.servers.length,
+    })),
     warnings: p.warnings,
     has_resolvers: p.hasResolvers,
   };

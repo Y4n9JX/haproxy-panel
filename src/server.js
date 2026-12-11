@@ -322,6 +322,7 @@ route('POST', '/api/rules/parse', async (req, res) => {
     const p = rules.parse(content);
     json(res, 200, {
       rules: p.rules,
+      defaults: p.defaults,
       summary: {
         frontends: p.frontends.map(f => ({ name: f.name, mode: f.mode, default_backend: f.default_backend })),
         backends: Array.from(p.backends.values()).map(bk => ({ name: bk.name, mode: bk.mode, servers: bk.servers.length })),
@@ -343,7 +344,7 @@ route('POST', '/api/rules/render', async (req, res) => {
   if (!content.trim()) return json(res, 400, { error: 'content required' });
   if (!Array.isArray(b.rules)) return json(res, 400, { error: 'rules array required' });
   try {
-    const out = rules.render(content, b.rules);
+    const out = rules.render(content, b.rules, b.defaults);
     const back = rules.parse(out);
     json(res, 200, { content: out, warnings: back.warnings, rule_count: back.rules.length });
   } catch (e) {

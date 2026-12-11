@@ -252,7 +252,7 @@ function bindView() {}
  * 表格中每一行对应一条转发规则：域名 -> 后端 IP/域名 : 端口
  * ========================================================================== */
 
-const VIZ = { rules: [], summary: null, mode: 'code', loaded: false };
+const VIZ = { rules: [], defaults: [], summary: null, mode: 'code', loaded: false };
 
 function vizSlug(domain) {
   return String(domain || '').replace(/^\*\./, '').replace(/[^A-Za-z0-9]+/g, '_')
@@ -296,6 +296,46 @@ function vizRowHtml(r, idx) {
   </tr>`;
 }
 
+/** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
+/** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
+/** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
+function vizDefaultHtml(d, idx) {
+  const servers = Array.isArray(d.servers) ? d.servers : [];
+  const rows = servers.map((sv, i) => `
+    <tr data-didx="${idx}" data-sidx="${i}" class="${d.enabled === false ? 'viz-off' : ''}">
+      <td class="vd"><input type="text" data-k="sname" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.name || '')}" placeholder="real_tencent"></td>
+      <td class="vd"><input type="text" data-k="shost" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.host || '')}" placeholder="qq.com 或 1.2.3.4"></td>
+      <td class="vc vp"><input type="text" data-k="sport" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.port || '')}" placeholder="443"></td>
+      <td class="vd"><input type="text" data-k="sopts" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.options || '')}" placeholder="check inter 5s fall 3 rise 2"></td>
+      <td class="vc">
+        <button type="button" class="icon danger" data-dact="del-server" title="删除该回源">&times;</button>
+      </td>
+    </tr>`).join('');
+  const head = '<thead><tr><th class="c-host">server 名</th><th class="c-host">回源地址</th><th class="c-port">端口</th><th class="c-dom">server 参数</th><th class="c-act"></th></tr></thead>';
+  return `
+    <div class="viz-default" data-did="${esc(d.id || '')}" data-didx="${idx}">
+      <div class="viz-default-head">
+        <label class="vz-chk"><input type="checkbox" data-k="denabled" data-didx="${idx}" ${d.enabled === false ? '' : 'checked'}> 启用默认回源</label>
+        <span class="hint">未匹配到域名时的兜底目标</span>
+        <span class="hint">backend</span>
+        <input type="text" class="vz-be" data-k="dbackend" data-didx="${idx}" value="${esc(d.backend || '')}" placeholder="be_tls_443_fallback">
+        <button type="button" class="btn sm" data-dact="add-server">＋ 加回源</button>
+        <button type="button" class="icon danger" data-dact="del-default" title="删除默认回源">&times;</button>
+      </div>
+      <table class="viz-table viz-def-table">${head}<tbody>${rows || '<tr><td colspan="5" class="empty">没有回源，点「＋ 加回源」添加</td></tr>'}</tbody></table>
+    </div>`;
+}
+
+function vizRenderDefaults(m) {
+  const box = m.querySelector('#g-viz-def');
+  if (!box) return;
+  if (!VIZ.defaults || !VIZ.defaults.length) {
+    box.innerHTML = '<div class="empty">当前配置里没有 default_backend 兜底回源。<br>可在代码模式里加一行 <code>default_backend be_xxx</code>，或点上面的「＋ 新增默认回源」。</div>';
+    return;
+  }
+  box.innerHTML = VIZ.defaults.map((d, i) => vizDefaultHtml(d, i)).join('');
+}
+
 function vizRenderTable(m) {
   const box = m.querySelector('#g-viz-body');
   if (!box) return;
@@ -305,6 +345,7 @@ function vizRenderTable(m) {
     const head = '<thead><tr><th class="c-en">启用</th><th class="c-dom">域名</th><th class="c-mode">匹配</th><th class="c-fe">前端</th><th class="c-host">后端地址</th><th class="c-port">端口</th><th class="c-act"></th></tr></thead>';
     box.innerHTML = '<table class="viz-table">' + head + '<tbody>' + VIZ.rules.map(vizRowHtml).join('') + '</tbody></table>';
   }
+  vizRenderDefaults(m);
   const w = m.querySelector('#g-viz-warn');
   if (w) {
     const warn = (VIZ.summary && VIZ.summary.warnings) || [];
@@ -312,6 +353,46 @@ function vizRenderTable(m) {
       ? '<div class="warn-box">解析提示：<br>' + warn.map(x => '• ' + esc(x)).join('<br>') + '</div>'
       : '';
   }
+}
+
+/** 新增一个默认回源 */
+function vizAddDefault(m) {
+  const fe = (VIZ.summary && VIZ.summary.frontends && VIZ.summary.frontends[0]) || {};
+  VIZ.defaults.push({
+    id: 'newdef-' + Date.now(),
+    frontend: fe.name || 'fe_tls_443',
+    backend: 'be_default',
+    mode: fe.mode === 'http' ? 'http' : 'tcp',
+    enabled: true,
+    servers: [{ name: 'srv_default', host: '', port: '', options: '' }],
+  });
+  vizRenderDefaults(m);
+}
+
+/** 默认回源单元格改动 -> 写回 */
+function vizSyncDefault(tr) {
+  const d = VIZ.defaults[+tr.dataset.didx];
+  if (!d) return;
+  const sv = (d.servers || [])[+tr.dataset.sidx];
+  tr.querySelectorAll('[data-k]').forEach(el => {
+    const k = el.dataset.k;
+    if (k === 'denabled') { d.enabled = el.checked; tr.classList.toggle('viz-off', !el.checked); return; }
+    if (k === 'dbackend') { d.backend = el.value.trim(); return; }
+    if (!sv) return;
+    if (k === 'sname') { sv.name = el.value.trim(); return; }
+    if (k === 'sport') { sv.port = el.value.trim(); return; }
+    if (k === 'sopts') { sv.options = el.value.trim(); return; }
+    if (k === 'shost') {
+      let v = el.value.trim();
+      const i = v.lastIndexOf(':');
+      if (v && i > 0 && /^\d+$/.test(v.slice(i + 1))) {
+        if (!sv.port) sv.port = v.slice(i + 1);
+        v = v.slice(0, i);
+      }
+      sv.host = v;
+      return;
+    }
+  });
 }
 
 /** 单元格改动 -> 写回规则对象 */
@@ -344,6 +425,7 @@ async function vizParse(m) {
   try {
     const res = await apiPost('/api/rules/parse', { content });
     VIZ.rules = res.rules || [];
+    VIZ.defaults = res.defaults || [];
     VIZ.summary = res.summary || null;
     VIZ.loaded = true;
     vizRenderTable(m);
@@ -358,7 +440,7 @@ async function vizParse(m) {
 async function vizRender(m) {
   const content = m.querySelector('#g-template').value;
   try {
-    const res = await apiPost('/api/rules/render', { content, rules: VIZ.rules });
+    const res = await apiPost('/api/rules/render', { content, rules: VIZ.rules, defaults: VIZ.defaults });
     m.querySelector('#g-template').value = res.content;
     const w = m.querySelector('#g-viz-warn');
     if (w && res.warnings && res.warnings.length) {
@@ -430,7 +512,7 @@ window.openGroup = function (id) {
 window.editGroup = function (id) {
   const g = id ? state.groups.find(x => x.id === id) : null;
   // 重置可视化状态（每次打开重新解析）
-  VIZ.rules = []; VIZ.summary = null; VIZ.loaded = false; VIZ.mode = 'code';
+  VIZ.rules = []; VIZ.defaults = []; VIZ.summary = null; VIZ.loaded = false; VIZ.mode = 'code';
   const m = openModal(g ? '编辑分组' : '新建分组', `
     <div class="field"><label>名称 *</label><input id="g-name" value="${esc(g?.name || '')}" placeholder="例如：生产环境-华东"></div>
     <div class="field"><label>描述</label><input id="g-desc" value="${esc(g?.description || '')}"></div>
@@ -448,9 +530,13 @@ window.editGroup = function (id) {
       <div id="g-viz" style="display:none">
         <div class="viz-toolbar">
           <button type="button" class="btn sm" id="g-viz-add">＋ 新增规则</button>
+          <button type="button" class="btn sm" id="g-viz-defadd">＋ 新增默认回源</button>
           <span class="hint" id="g-viz-count"></span>
         </div>
+        <div class="viz-section-title">转发规则（域名 → 回源）</div>
         <div id="g-viz-body"></div>
+        <div class="viz-section-title">默认回源（default_backend · 未匹配到域名时的兜底）</div>
+        <div id="g-viz-def"></div>
         <div id="g-viz-warn"></div>
         <div class="hint">可视化模式下修改后保存，配置会以「外科手术式」方式改写：只重写 acl / use_backend / server 行，其余内容原样保留。</div>
       </div>
@@ -482,6 +568,71 @@ window.editGroup = function (id) {
   };
   codeBtn.onclick = () => setMode('code');
   vizBtn.onclick = () => setMode('viz');
+
+  // 默认回源区块交互
+  const defBox = m.querySelector('#g-viz-def');
+  const defAddBtn = m.querySelector('#g-viz-defadd');
+  if (defAddBtn) defAddBtn.onclick = () => vizAddDefault(m);
+  if (defBox) {
+    const onEdit = e => {
+      const el = e.target;
+      if (!el.dataset || !el.dataset.k) return;
+      const idx = el.dataset.didx;
+      const d = VIZ.defaults[+idx];
+      if (!d) return;
+      const k = el.dataset.k;
+      if (k === 'denabled') { d.enabled = el.checked; }
+      else if (k === 'dbackend') { d.backend = el.value.trim(); }
+      else {
+        const sv = (d.servers || [])[+el.dataset.sidx];
+        if (!sv) return;
+        if (k === 'sname') sv.name = el.value.trim();
+        else if (k === 'sport') sv.port = el.value.trim();
+        else if (k === 'sopts') sv.options = el.value.trim();
+        else if (k === 'shost') {
+          let v = el.value.trim();
+          const i = v.lastIndexOf(':');
+          if (v && i > 0 && /^\d+$/.test(v.slice(i + 1))) {
+            if (!sv.port) sv.port = v.slice(i + 1);
+            v = v.slice(0, i);
+          }
+          sv.host = v;
+        }
+      }
+      updateCount();
+    };
+    defBox.addEventListener('input', onEdit);
+    defBox.addEventListener('change', onEdit);
+    defBox.addEventListener('click', e => {
+      const btn = e.target.closest('[data-dact]');
+      if (!btn) return;
+      const act = btn.dataset.dact;
+      const wrap = btn.closest('.viz-default');
+      if (!wrap) return;
+      const dd = VIZ.defaults[+wrap.dataset.didx];
+      if (!dd) return;
+      if (act === 'add-server') {
+        dd.servers = dd.servers || [];
+        dd.servers.push({ name: 'srv_' + (dd.servers.length + 1), host: '', port: '', options: '' });
+        vizRenderDefaults(m);
+        updateCount();
+        return;
+      }
+      if (act === 'del-server') {
+        const tr = btn.closest('tr[data-sidx]');
+        if (!tr) return;
+        dd.servers.splice(+tr.dataset.sidx, 1);
+        vizRenderDefaults(m);
+        updateCount();
+        return;
+      }
+      if (act === 'del-default') {
+        const i = VIZ.defaults.findIndex(x => x.id === wrap.dataset.did);
+        if (i >= 0) { VIZ.defaults.splice(i, 1); vizRenderDefaults(m); updateCount(); }
+        return;
+      }
+    });
+  }
 
   // 可视化表格交互
   const body = m.querySelector('#g-viz-body');

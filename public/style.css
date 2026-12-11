@@ -117,3 +117,26 @@ pre.config{background:var(--bg);border:1px solid var(--line);border-radius:6px;p
 .icon.danger:hover{background:var(--err);border-color:var(--err);color:#fff}
 .warn-box{background:rgba(240,180,41,.12);border:1px solid rgba(240,180,41,.35);color:var(--warn);padding:8px 12px;border-radius:6px;font-size:12px;margin-top:10px;line-height:1.6}
 #g-viz-body .empty{padding:24px;font-size:12.5px}
+/* 默认回源区块样式 */
+.viz-section-title {
+  margin: 14px 0 6px; padding: 4px 0;
+  font-size: 12px; font-weight: 600; color: var(--fg2);
+  border-bottom: 1px solid var(--line);
+}
+.viz-default {
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; margin-bottom: 12px;
+  background: var(--bg2);
+}
+.viz-default-head {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.viz-default-head .vz-chk { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.viz-default-head .vz-be {
+  width: 200px; padding: 4px 8px;
+  border: 1px solid var(--line); border-radius: 5px;
+  background: var(--bg); color: var(--fg); font-size: 13px;
+}
+.viz-def-table td { padding: 4px 6px; }
+.viz-def-table input { width: 100%; }
