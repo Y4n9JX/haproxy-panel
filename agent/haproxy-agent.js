@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.3.0';
+const AGENT_VERSION = '1.4.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -292,25 +292,41 @@ function detectMachineId() {
 
 /** 本机外网 IPv4：优先网卡地址，回退到 DNS 查询 */
 function detectHostIp() {
-  // 优先取「访问面板时所用的出口 IP」——这才是面板能连回来的地址。
-  // 机器常有多网卡，os.networkInterfaces() 的第一个 IP 往往是内网地址。
+  // 取「到面板的路由源地址」——面板需要用它连回本机，这才是正确的 SSH 目标 IP。
+  // 注意不能用 api.ipify.org 之类的外网出口 IP：多 IP / NAT 机器上那是网关地址，不是本机。
+  const panelHost = (() => {
+    try { return new URL(PANEL).hostname; } catch { return ''; }
+  })();
+  if (panelHost) {
+    try {
+      const v = execFileSync('sh', ['-c',
+        "ip route get " + panelHost.replace(/'/g, "") + " 2>/dev/null | grep -oP 'src \\K[0-9.]+' | head -1"
+      ], { encoding: 'utf8', timeout: 5000 }).trim();
+      if (v && /^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return v;
+    } catch { /* ignore */ }
+  }
+  // 回退：出口 IP
   try {
     const v = execFileSync('sh', ['-c',
-      "curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 5 https://ifconfig.me/ip 2>/dev/null || ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \\K[0-9.]+' | head -1"
+      "curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 5 https://ifconfig.me/ip 2>/dev/null"
     ], { encoding: 'utf8', timeout: 8000 }).trim();
     if (v && /^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return v;
   } catch { /* ignore */ }
+  // 回退：网卡地址（优先非内网段）
   const nets = os.networkInterfaces() || {};
   const priv = new Set(['127.0.0.1', '::1']);
+  const privCidr = /^10\./;
   const cands = [];
+  const privCands = [];
   for (const name of Object.keys(nets)) {
     for (const ni of nets[name] || []) {
       if (ni.family !== 'IPv4' && ni.family !== 4) continue;
       if (ni.internal || priv.has(ni.address)) continue;
-      cands.push(ni.address);
+      (privCidr.test(ni.address) ? privCands : cands).push(ni.address);
     }
   }
   if (cands.length) return cands[0];
+  if (privCands.length) return privCands[0];
   try {
     const v = execFileSync('sh', ['-c', "hostname -I 2>/dev/null | awk '{print \\$1}'"], { encoding: 'utf8', timeout: 5000 }).trim();
     if (v) return v;
