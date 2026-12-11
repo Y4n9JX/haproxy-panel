@@ -84,6 +84,29 @@ tests/         冒烟测试 + 端到端测试
 - 「↑ ↓」可调整规则顺序，顺序即 `use_backend` 的匹配优先级
 - 切回「代码编辑」时把表格改动回写到模板文本
 
+### 默认回源（default_backend）
+
+当一个 frontend 上挂了多条域名规则（SNI / Host），没有一条匹配上时，请求会落到该 frontend 的 `default_backend`——也就是「兜底回源」。面板会把它单独解析成一条**默认回源**条目，显示在可视化编辑里：
+
+- 位置：可视化编辑面板中「转发规则（域名 → 回源）」下方的「默认回源（default_backend · 未匹配到域名时的兜底）」区块
+- 可编辑内容：启用开关 · backend 名 · 回源 server（name / host / port / options）
+- 「＋ 新增默认回源」可添加多个 frontend 的兜底后端
+- 「＋ 加回源」可给同一个 default backend 加多条 server 行
+- 取消勾选「启用」→ `default_backend` 行以注释形式保留在配置里
+- 删掉该条目 → 删除配置里的 `default_backend` 行（对应的 backend 块保留）
+
+例：
+
+```haproxy
+frontend fe_tls_443
+  bind *:443
+  default_backend be_tls_443_fallback     # 没匹配到 SNI 的请求走这里
+
+backend be_tls_443_fallback
+  mode tcp
+  server real_tencent qq.com:443 check
+```
+
 改动始终作用在**分组模板**上；保存分组后再同步到各服务器（可先看 diff 预览）。
 
 相关 API：
