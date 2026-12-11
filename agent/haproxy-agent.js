@@ -1,0 +1,473 @@
+#!/usr/bin/env node
+/**
+ * HAProxy 探针 Agent（独立发布，零 npm 依赖，仅需 Node.js >= 18）
+ *
+ * 运行方式：
+ *   node haproxy-agent.js --panel http://panel:8787 --token <INSTALL_TOKEN>
+ *   node haproxy-agent.js --panel http://panel:8787 --key <PROBE_KEY>
+ *
+ * 行为：
+ *   1. 首次启动用一次性 install_token 向面板注册，换取正式 probe_key 并落盘；
+ *   2. 自动探测本机现有 haproxy 配置文件路径，把全文回传给面板（= 自动读取现成配置）；
+ *   3. 周期心跳 + 轮询任务：
+ *        read_config  -> 回传当前配置全文与语法校验结果
+ *        apply_config -> 备份 -> 写入 -> haproxy -c 校验 -> 失败回滚 -> reload
+ *
+ * 安全约定：
+ *   - 绝不打印 probe_key / install_token / API Token；
+ *   - 未经中心面板下发任务，绝不修改本机 haproxy 配置。
+ */
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { execFile, execFileSync } = require('node:child_process');
+
+const AGENT_VERSION = '1.0.0';
+const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
+const POLL_INTERVAL_MS = 5000;
+const DEFAULT_CONFIG_PATHS = [
+  '/etc/haproxy/haproxy.cfg',
+  '/usr/local/etc/haproxy/haproxy.cfg',
+  '/usr/local/etc/haproxy.cfg',
+  '/opt/haproxy/conf/haproxy.cfg',
+  '/etc/haproxy/haproxy.conf',
+];
+
+// ---------- 参数 ----------
+function parseArgs(argv) {
+  const out = { panel: '', token: '', key: '', state: process.env.AGENT_STATE_DIR || DEFAULT_STATE_DIR, configPath: '', serviceName: '' };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => (i + 1 < argv.length ? argv[++i] : '');
+    if (a === '--panel' || a === '-p') out.panel = next();
+    else if (a === '--token' || a === '-t') out.token = next();
+    else if (a === '--key' || a === '-k') out.key = next();
+    else if (a === '--state') out.state = next();
+    else if (a === '--config-path' || a === '-c') out.configPath = next();
+    else if (a === '--service-name' || a === '-s') out.serviceName = next();
+    else if (a === '--version' || a === '-v') out.version = true;
+    else if (a === '--help' || a === '-h') out.help = true;
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv);
+if (args.help || args.version) {
+  console.log('haproxy-agent ' + AGENT_VERSION);
+  console.log('usage: haproxy-agent --panel <url> [--token <install_token> | --key <probe_key>] [--state <dir>] [--config-path <path>] [--service-name <name>]');
+  process.exit(0);
+}
+
+const STATE_DIR = args.state;
+const STATE_FILE = path.join(STATE_DIR, 'agent.json');
+const PANEL = (args.panel || process.env.PANEL_URL || '').replace(/\/+$/, '');
+if (!PANEL) {
+  console.error('[agent] 缺少 --panel 参数');
+  process.exit(2);
+}
+
+// ---------- 日志（绝不输出敏感信息） ----------
+const REDACT = /(probe_key|install_token|token|password|secret|key)=([^\s&"']+)/gi;
+function log(...args) {
+  const ts = new Date().toISOString();
+  const msg = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+  console.log('[' + ts + '] ' + msg.replace(REDACT, '$1=***'));
+}
+function err(...args) {
+  const ts = new Date().toISOString();
+  const msg = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+  console.error('[' + ts + '] ' + msg.replace(REDACT, '$1=***'));
+}
+
+// ---------- 状态持久化 ----------
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+function saveState(st) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
+  } catch (e) {
+    err('保存状态失败:', e.message);
+  }
+}
+const state = loadState();
+let probeKey = state.probe_key || args.key || '';
+if (!probeKey && !args.token) {
+  err('没有可用的 probe_key，请使用 --token <install_token> 或 --key <probe_key>');
+  process.exit(2);
+}
+
+// ---------- HTTP 客户端（零依赖） ----------
+function request(method, urlPath, bodyObj, extraHeaders) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlPath, PANEL); } catch (e) { return reject(e); }
+    const data = bodyObj === undefined ? null : Buffer.from(JSON.stringify(bodyObj), 'utf8');
+    const headers = Object.assign({ 'User-Agent': 'haproxy-agent/' + AGENT_VERSION }, extraHeaders || {});
+    if (data) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = data.length;
+    }
+    const mod = u.protocol === 'https:' ? require('node:https') : require('node:http');
+    const req = mod.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method,
+        headers,
+        timeout: 30000,
+        rejectUnauthorized: false,
+      },
+      res => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch { /* 非 JSON */ }
+          if (res.statusCode >= 200 && res.statusCode < 300) return resolve(json);
+          const e = new Error('HTTP ' + res.statusCode + ' ' + (json && json.error ? json.error : text.slice(0, 200)));
+          e.status = res.statusCode;
+          e.payload = json;
+          reject(e);
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('请求超时')); });
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+// ---------- 本机 haproxy 探测 ----------
+function fileExists(p) {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+}
+
+function detectConfigPath() {
+  // 显式指定优先于自动探测
+  if (args.configPath) return args.configPath;
+  if (state.config_path && fileExists(state.config_path)) return state.config_path;
+  for (const p of DEFAULT_CONFIG_PATHS) {
+    if (fileExists(p)) return p;
+  }
+  // systemd ExecStart
+  try {
+    const out = execFileSync('sh', ['-c', 'systemctl cat haproxy 2>/dev/null || cat /lib/systemd/system/haproxy.service /etc/systemd/system/haproxy.service 2>/dev/null'], { encoding: 'utf8' });
+    const m = out.match(/ExecStart=[^\s]*\s+.*?-f\s+(\S+)/);
+    if (m && fileExists(m[1])) return m[1];
+    const m2 = out.match(/-f\s+(\S+)/);
+    if (m2 && fileExists(m2[1])) return m2[1];
+  } catch { /* ignore */ }
+  // 运行中的进程命令行
+  try {
+    const out = execFileSync('sh', ['-c', "ps -eo args 2>/dev/null | grep '[h]aproxy' | head -n 5"], { encoding: 'utf8' });
+    const m = out.match(/-f\s+(\S+)/);
+    if (m && fileExists(m[1])) return m[1];
+  } catch { /* ignore */ }
+  return DEFAULT_CONFIG_PATHS[0];
+}
+
+function detectServiceName() {
+  if (args.serviceName) return args.serviceName;
+  if (state.service_name) return state.service_name;
+  try {
+    const out = execFileSync('sh', ['-c', 'systemctl list-unit-files 2>/dev/null | awk "{print \$1}" | grep "^haproxy\\." | head -n 1'], { encoding: 'utf8' });
+    const line = (out || '').trim().split('\n')[0];
+    if (line) return line;
+  } catch { /* ignore */ }
+  return 'haproxy';
+}
+
+function haproxyVersion() {
+  try { return execFileSync('haproxy', ['-v'], { encoding: 'utf8', timeout: 8000 }).split('\n')[0].trim(); }
+  catch { return ''; }
+}
+
+function readConfig(cfgPath) {
+  try {
+    const s = fs.readFileSync(cfgPath, 'utf8');
+    return { ok: true, content: s };
+  } catch (e) {
+    return { ok: false, content: '', error: e.message };
+  }
+}
+
+/** haproxy -c -f <file> 语法校验 */
+function checkSyntax(cfgPath) {
+  try {
+    const out = execFileSync('haproxy', ['-c', '-f', cfgPath], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+    return { ok: true, output: (out || '').trim() };
+  } catch (e) {
+    const msg = ((e.stdout || '') + (e.stderr || '')).trim();
+    return { ok: false, output: msg || String(e.message || e) };
+  }
+}
+
+function runCmd(cmd, timeoutMs) {
+  return new Promise(resolve => {
+    execFile('/bin/sh', ['-c', cmd], { timeout: timeoutMs || 60000 }, (e, stdout, stderr) => {
+      resolve({ ok: !e, output: ((stdout || '') + (stderr || '')).trim(), code: e ? (e.code == null ? 1 : e.code) : 0 });
+    });
+  });
+}
+
+/** 重载 haproxy：兼容 systemd / SysV init / OpenRC */
+async function reloadHaproxy(serviceName, customCmd) {
+  if (customCmd) {
+    const r = await runCmd(customCmd);
+    return { ok: r.ok, message: r.output || (r.ok ? '自定义 reload 命令执行成功' : '自定义 reload 命令执行失败') };
+  }
+  const svc = serviceName || 'haproxy';
+  // systemd
+  try {
+    const hasSystemd = await runCmd('command -v systemctl >/dev/null 2>&1 && systemctl cat ' + svc + ' >/dev/null 2>&1 && echo yes', 10000);
+    if (hasSystemd.ok && hasSystemd.output.includes('yes')) {
+      const r = await runCmd('systemctl reload ' + svc + ' 2>&1 || systemctl restart ' + svc + ' 2>&1');
+      return { ok: r.ok, message: r.output || ('systemctl reload ' + svc + ' 完成') };
+    }
+  } catch { /* ignore */ }
+  // SysV
+  try {
+    const hasInit = await runCmd('test -x /etc/init.d/' + svc + ' && echo yes', 5000);
+    if (hasInit.ok && hasInit.output.includes('yes')) {
+      const r = await runCmd('/etc/init.d/' + svc + ' reload 2>&1 || /etc/init.d/' + svc + ' restart 2>&1');
+      return { ok: r.ok, message: r.output || ('/etc/init.d/' + svc + ' reload 完成') };
+    }
+  } catch { /* ignore */ }
+  // OpenRC
+  try {
+    const hasRcm = await runCmd('command -v rc-service >/dev/null 2>&1 && echo yes', 5000);
+    if (hasRcm.ok && hasRcm.output.includes('yes')) {
+      const r = await runCmd('rc-service ' + svc + ' reload 2>&1 || rc-service ' + svc + ' restart 2>&1');
+      return { ok: r.ok, message: r.output || ('rc-service ' + svc + ' reload 完成') };
+    }
+  } catch { /* ignore */ }
+  // 兜底：直接发信号给 haproxy master
+  try {
+    const r = await runCmd("kill -USR2 \$(cat /var/run/haproxy.pid 2>/dev/null) 2>&1 && echo signaled", 10000);
+    if (r.ok && r.output.includes('signaled')) return { ok: true, message: '已向 haproxy master 进程发送 USR2 信号' };
+  } catch { /* ignore */ }
+  return { ok: false, message: '未找到可用的 reload 方式（systemd / init.d / rc-service 均不可用）' };
+}
+
+// ---------- 注册 ----------
+async function register() {
+  const cfgPath = detectConfigPath();
+  const svc = detectServiceName();
+  const content = readConfig(cfgPath);
+  const useToken = !probeKey && !!args.token;
+  const payload = {
+    install_token: useToken ? args.token : undefined,
+    probe_key: useToken ? undefined : probeKey,
+    hostname: os.hostname(),
+    platform: os.platform() + ' ' + os.release(),
+    agent_version: AGENT_VERSION,
+    haproxy_version: haproxyVersion(),
+    config_path: cfgPath,
+    service_name: svc,
+    config_content: content.ok ? content.content : '',
+  };
+  const r = await request('POST', '/api/probe/register', payload);
+  probeKey = (r && r.probe_key) || probeKey;
+  state.probe_key = probeKey;
+  state.config_path = cfgPath;
+  state.service_name = svc;
+  if (args.configPath) state.config_path = args.configPath;
+  state.panel = PANEL;
+  state.registered_at = new Date().toISOString();
+  saveState(state);
+  log('注册成功。已读取现有配置：' + cfgPath + '（' + (content.ok ? content.content.length : 0) + ' 字节）');
+  return r;
+}
+
+// ---------- 任务执行 ----------
+async function handleTask(task) {
+  const kind = task.kind;
+  const payload = task.payload || {};
+  if (kind === 'read_config') {
+    const cfgPath = payload.config_path || detectConfigPath();
+    const r = readConfig(cfgPath);
+    const chk = checkSyntax(cfgPath);
+    return {
+      content: r.ok ? r.content : '',
+      config_path: cfgPath,
+      syntax_ok: chk.ok,
+      syntax_output: chk.output,
+      read_ok: r.ok,
+      read_error: r.ok ? '' : r.error,
+    };
+  }
+
+  if (kind === 'apply_config') {
+    const content = typeof payload.content === 'string' ? payload.content : null;
+    if (content === null) throw new Error('apply_config 缺少 content');
+    const cfgPath = payload.config_path || detectConfigPath();
+    const svc = payload.service_name || detectServiceName();
+    const dir = path.dirname(cfgPath);
+    const backupPath = cfgPath + '.bak.' + Date.now();
+    const tmpPath = path.join(dir, '.' + path.basename(cfgPath) + '.candidate.' + process.pid);
+
+    // 1. 备份原配置
+    const orig = readConfig(cfgPath);
+    let backedUp = false;
+    if (orig.ok) {
+      try {
+        fs.copyFileSync(cfgPath, backupPath);
+        backedUp = true;
+      } catch (e) {
+        throw new Error('备份失败: ' + e.message);
+      }
+    }
+
+    const rollback = () => {
+      try {
+        if (backedUp) {
+          fs.copyFileSync(backupPath, cfgPath);
+          return '已回滚到备份 ' + backupPath;
+        }
+        if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+        return '已移除新写入的配置（原先无配置文件）';
+      } catch (e) {
+        return '回滚失败: ' + e.message;
+      }
+    };
+
+    // 2. 写候选文件
+    try {
+      fs.writeFileSync(tmpPath, content, 'utf8');
+      if (backedUp) fs.copyFileSync(tmpPath, cfgPath);
+      else fs.renameSync(tmpPath, cfgPath);
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch (e) {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw new Error('写入配置失败: ' + e.message);
+    }
+
+    // 3. 语法校验，失败则回滚
+    const chk = checkSyntax(cfgPath);
+    if (!chk.ok) {
+      const rb = rollback();
+      const e = new Error('配置语法校验失败，已回滚。校验输出: ' + (chk.output || '').slice(0, 500));
+      e.rolledBack = true;
+      e.rollbackMessage = rb;
+      e.syntaxOutput = chk.output;
+      throw e;
+    }
+
+    // 4. reload
+    let reloadMsg = '未要求重载';
+    if (payload.reload !== false) {
+      const rr = await reloadHaproxy(svc, payload.reload_cmd || '');
+      reloadMsg = rr.message;
+      if (!rr.ok) {
+        const rb = rollback();
+        const e = new Error('reload 失败，已回滚。' + reloadMsg);
+        e.rolledBack = true;
+        e.rollbackMessage = rb;
+        e.syntaxOutput = chk.output;
+        throw e;
+      }
+    }
+
+    return {
+      content,
+      config_path: cfgPath,
+      backup_path: backedUp ? backupPath : '',
+      syntax_ok: true,
+      syntax_output: chk.output,
+      reload_message: reloadMsg,
+      rolled_back: false,
+    };
+  }
+
+  if (kind === 'ping') return { pong: true, ts: new Date().toISOString() };
+
+  throw new Error('未知任务类型: ' + kind);
+}
+
+// ---------- 主循环 ----------
+let running = true;
+function shutdown(sig) {
+  log('收到信号 ' + sig + '，退出');
+  running = false;
+  setTimeout(() => process.exit(0), 200).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+async function main() {
+  log('haproxy-agent ' + AGENT_VERSION + ' 启动，面板: ' + PANEL);
+  // 注册：首次带 install_token，之后带已保存的 probe_key
+  try {
+    await register();
+  } catch (e) {
+    err('注册失败:', e.message);
+    if (!probeKey && !args.token) process.exit(1);
+    if (probeKey) {
+      err('使用已有 probe_key 继续轮询');
+    } else {
+      err('无法取得有效凭据，退出');
+      process.exit(1);
+    }
+  }
+
+  let tick = 0;
+  while (running) {
+    try {
+      const tasks = await request('POST', '/api/probe/poll', { probe_key: probeKey });
+      const list = Array.isArray(tasks) ? tasks : (tasks && tasks.tasks) || [];
+      for (const t of list) {
+        try {
+          const result = await handleTask(t);
+          await request('POST', '/api/probe/task/' + encodeURIComponent(t.id) + '/complete', {
+            probe_key: probeKey,
+            status: 'ok',
+            result,
+          });
+          log('任务完成: ' + t.kind + ' (' + t.id + ')');
+        } catch (e) {
+          err('任务失败: ' + t.kind + ' (' + t.id + '): ' + e.message);
+          await request('POST', '/api/probe/task/' + encodeURIComponent(t.id) + '/complete', {
+            probe_key: probeKey,
+            status: 'error',
+            error: e.message,
+            result: {
+              rolled_back: !!e.rolledBack,
+              rollback_message: e.rollbackMessage || '',
+              syntax_output: e.syntaxOutput || '',
+            },
+          }).catch(() => {});
+        }
+      }
+      // 每 60 秒做一次轻量心跳（带当前配置指纹，便于面板判断新鲜度）
+      if (tick % 12 === 0) {
+        const cfgPath = detectConfigPath();
+        const r = readConfig(cfgPath);
+        const hash = r.ok ? crypto.createHash('sha256').update(r.content).digest('hex').slice(0, 16) : '';
+        await request('POST', '/api/probe/poll', { probe_key: probeKey, heartbeat: true, config_hash: hash })
+          .catch(() => {});
+      }
+    } catch (e) {
+      err('轮询失败:', e.message);
+    }
+    tick++;
+    await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
+  }
+}
+
+main().catch(e => {
+  err('致命错误:', e.message);
+  process.exit(1);
+});

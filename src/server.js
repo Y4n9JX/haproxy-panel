@@ -1,0 +1,661 @@
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { URL } = require('node:url');
+const {
+  db, uid, now, rowToGroup, rowToServer, encryptSecret, parseJson,
+  createUser, getUserByName, getUser, listUsers, setUserPassword, deleteUser, countAdmins,
+  createSession, getSessionUser, deleteSession, purgeSessions, publicUser, verifyPassword,
+} = require('./db');
+const sync = require('./sync');
+const ssh = require('./ssh');
+const inspect = require('./inspect');
+const probe = require('./probe');
+
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '0.0.0.0';
+
+// ---------------- auth ----------------
+// API_TOKEN 保留为「运维/免登录后门」，正常交互走帐密登录 + 会话 Cookie
+const API_TOKEN = process.env.API_TOKEN || '';
+const SESSION_COOKIE = 'hap_session';
+const SESSION_TTL_HOURS = Number(process.env.SESSION_TTL_HOURS || 12);
+const SECURE_COOKIE = String(process.env.SECURE_COOKIE || '0') === '1';
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.cookie;
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+/** 取当前登录用户（会话 Cookie 优先，其次 Bearer token） */
+function currentUser(req) {
+  const cookieToken = parseCookies(req)[SESSION_COOKIE];
+  const u = getSessionUser(cookieToken);
+  if (u) return u;
+  const h = req.headers['authorization'] || '';
+  const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
+  if (bearer && bearer === API_TOKEN) {
+    const admin = db.prepare("SELECT * FROM users WHERE role='admin' AND enabled=1 ORDER BY created_at LIMIT 1").get();
+    return admin || { id: 'apikey', username: 'api-token', role: 'admin', enabled: 1 };
+  }
+  return null;
+}
+
+function checkAuth(req, url) {
+  if (API_TOKEN) {
+    const h = req.headers['authorization'] || '';
+    const bearer = h.startsWith('Bearer ') ? h.slice(7) : '';
+    const q = url.searchParams.get('token') || '';
+    if (bearer === API_TOKEN || q === API_TOKEN) return true;
+  }
+  return !!currentUser(req);
+}
+
+function setSessionCookie(res, token, maxAgeSec) {
+  const bits = [
+    SESSION_COOKIE + '=' + token,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    'Max-Age=' + maxAgeSec,
+  ];
+  if (SECURE_COOKIE) bits.push('Secure');
+  res.setHeader('Set-Cookie', bits.join('; '));
+}
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', SESSION_COOKIE + '=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+}
+
+// ---------------- helpers ----------------
+function json(res, code, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > 5 * 1024 * 1024) throw new Error('payload too large');
+    chunks.push(c);
+  }
+  if (!chunks.length) return {};
+  const raw = Buffer.concat(chunks).toString('utf8');
+  try { return JSON.parse(raw); } catch { throw new Error('invalid JSON'); }
+}
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.json': 'application/json' };
+
+function serveStatic(req, res, pathname) {
+  let rel = pathname === '/' ? '/index.html' : pathname;
+  const filePath = path.join(PUBLIC_DIR, path.normalize(rel).replace(/^([/\\])+/, ''));
+  if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); res.end('forbidden'); return; }
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('not found');
+    return;
+  }
+  const ext = path.extname(filePath);
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+// ---------------- routes ----------------
+const routes = [];
+function route(method, pattern, handler) {
+  const keys = [];
+  const re = new RegExp('^' + pattern.replace(/:([A-Za-z_]+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$');
+  routes.push({ method, re, keys, handler });
+}
+
+// ---- probe (agent) public API ----
+// 这些接口免登录（白名单），但每个接口内部自行校验安装 Token / 探针凭据。
+route('POST', '/api/probe/register', async (req, res) => {
+  const b = await readBody(req).catch(() => ({}));
+  try {
+    const r = probe.register({
+      install_token: b.install_token,
+      probe_key: b.probe_key,
+      hostname: b.hostname,
+      platform: b.platform,
+      agent_version: b.agent_version,
+      haproxy_version: b.haproxy_version,
+      config_path: b.config_path,
+      service_name: b.service_name,
+      config_content: b.config_content,
+    });
+    json(res, 200, {
+      ok: true,
+      server_id: r.server.id,
+      server_name: r.server.name,
+      probe_key: r.probe_key,
+      registered_via: r.registered_via,
+      config_stored: r.config_stored,
+    });
+  } catch (e) {
+    json(res, e.status || 400, { error: String(e.message) });
+  }
+});
+
+route('POST', '/api/probe/poll', async (req, res) => {
+  const b = await readBody(req).catch(() => ({}));
+  const key = String(b.probe_key || '').trim();
+  const server = probe.findByProbeKey(key);
+  if (!server) return json(res, 401, { error: '探针凭据无效' });
+  const tasks = probe.poll(server.id);
+  json(res, 200, { ok: true, server_id: server.id, tasks });
+});
+
+route('POST', '/api/probe/task/:id/complete', async (req, res, p) => {
+  const b = await readBody(req).catch(() => ({}));
+  const key = String(b.probe_key || '').trim();
+  const server = probe.findByProbeKey(key);
+  if (!server) return json(res, 401, { error: '探针凭据无效' });
+  const t = probe.getTask(p.id);
+  if (!t) return json(res, 404, { error: 'task not found' });
+  if (t.server_id !== server.id) return json(res, 403, { error: '任务不属于该探针' });
+  const out = probe.completeTask(p.id, { status: b.status, result: b.result, error: b.error });
+  json(res, 200, { ok: true, task: out ? { id: out.id, status: out.status } : null });
+});
+
+// ---- auth ----
+route('POST', '/api/auth/login', async (req, res) => {
+  const b = await readBody(req);
+  const username = String(b.username || '').trim();
+  const password = String(b.password || '');
+  if (!username || !password) return json(res, 400, { error: '用户名和密码不能为空' });
+  const u = getUserByName(username);
+  if (!u || !u.enabled || !verifyPassword(password, u.password_hash)) {
+    return json(res, 401, { error: '用户名或密码错误' });
+  }
+  const ip = req.socket.remoteAddress || '';
+  const sess = createSession(u.id, ip, req.headers['user-agent'] || '', SESSION_TTL_HOURS);
+  setSessionCookie(res, sess.token, SESSION_TTL_HOURS * 3600);
+  json(res, 200, { user: publicUser(u), token: sess.token, expires_at: sess.expires });
+});
+
+route('POST', '/api/auth/logout', (req, res) => {
+  deleteSession(parseCookies(req)[SESSION_COOKIE]);
+  clearSessionCookie(res);
+  json(res, 200, { ok: true });
+});
+
+route('GET', '/api/auth/me', (req, res) => {
+  const u = currentUser(req);
+  if (!u) return json(res, 401, { error: 'unauthorized' });
+  json(res, 200, { user: publicUser(u) });
+});
+
+route('POST', '/api/auth/password', async (req, res) => {
+  const u = currentUser(req);
+  if (!u) return json(res, 401, { error: 'unauthorized' });
+  const b = await readBody(req);
+  const oldPwd = String(b.old_password || '');
+  const newPwd = String(b.new_password || '');
+  if (!verifyPassword(oldPwd, u.password_hash)) return json(res, 400, { error: '当前密码不正确' });
+  if (newPwd.length < 6) return json(res, 400, { error: '新密码至少 6 位' });
+  setUserPassword(u.id, newPwd);
+  // 修改密码后使其它会话失效
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(u.id, parseCookies(req)[SESSION_COOKIE] || '');
+  json(res, 200, { ok: true });
+});
+
+// ---- users (admin only) ----
+function requireAdmin(req, res) {
+  const u = currentUser(req);
+  if (!u || u.role !== 'admin') { json(res, 403, { error: '需要管理员权限' }); return null; }
+  return u;
+}
+
+route('GET', '/api/users', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  json(res, 200, listUsers());
+});
+
+route('POST', '/api/users', async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = await readBody(req);
+  const username = String(b.username || '').trim();
+  const password = String(b.password || '');
+  if (!username || !password) return json(res, 400, { error: '用户名和密码不能为空' });
+  if (password.length < 6) return json(res, 400, { error: '密码至少 6 位' });
+  if (getUserByName(username)) return json(res, 409, { error: '用户名已存在' });
+  const u = createUser(username, password, b.role === 'viewer' ? 'viewer' : 'admin');
+  json(res, 201, publicUser(u));
+});
+
+route('PUT', '/api/users/:id', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const u = getUser(p.id);
+  if (!u) return json(res, 404, { error: 'not found' });
+  const b = await readBody(req);
+  if (b.password) {
+    if (String(b.password).length < 6) return json(res, 400, { error: '密码至少 6 位' });
+    setUserPassword(p.id, String(b.password));
+  }
+  if (b.role && ['admin', 'viewer'].includes(b.role)) {
+    if (u.role === 'admin' && b.role !== 'admin' && countAdmins() <= 1) {
+      return json(res, 400, { error: '至少保留一个管理员' });
+    }
+    db.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?').run(b.role, now(), p.id);
+  }
+  if (b.enabled !== undefined) {
+    const on = b.enabled ? 1 : 0;
+    if (!on && u.role === 'admin' && countAdmins() <= 1) {
+      return json(res, 400, { error: '至少保留一个启用的管理员' });
+    }
+    db.prepare('UPDATE users SET enabled = ?, updated_at = ? WHERE id = ?').run(on, now(), p.id);
+    if (!on) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(p.id);
+  }
+  json(res, 200, publicUser(getUser(p.id)));
+});
+
+route('DELETE', '/api/users/:id', (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const u = getUser(p.id);
+  if (!u) return json(res, 404, { error: 'not found' });
+  if (u.role === 'admin' && countAdmins() <= 1) {
+    return json(res, 400, { error: '至少保留一个管理员' });
+  }
+  deleteUser(p.id);
+  json(res, 200, { ok: true });
+});
+
+// ---- groups ----
+route('GET', '/api/groups', (req, res) => {
+  const rows = db.prepare('SELECT * FROM groups ORDER BY name').all();
+  const counts = db.prepare('SELECT group_id, COUNT(*) c FROM servers GROUP BY group_id').all();
+  const cm = Object.fromEntries(counts.map(r => [r.group_id, r.c]));
+  json(res, 200, rows.map(r => ({ ...rowToGroup(r), server_count: cm[r.id] || 0 })));
+});
+
+route('POST', '/api/groups', async (req, res) => {
+  const b = await readBody(req);
+  if (!b.name) return json(res, 400, { error: 'name required' });
+  const id = uid();
+  db.prepare(`INSERT INTO groups (id,name,description,template,vars,sync_interval,auto_sync,created_at,updated_at)
+              VALUES (?,?,?,?,?,?,?,?,?)`)
+    .run(id, b.name, b.description || '', b.template || '', JSON.stringify(b.vars || {}), b.sync_interval | 0, b.auto_sync ? 1 : 0, now(), now());
+  json(res, 201, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(id)));
+});
+
+route('GET', '/api/groups/:id', (req, res, p) => {
+  const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id);
+  if (!g) return json(res, 404, { error: 'not found' });
+  const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? ORDER BY name').all(p.id).map(rowToServer);
+  json(res, 200, { ...rowToGroup(g), servers });
+});
+
+route('PUT', '/api/groups/:id', async (req, res, p) => {
+  const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id);
+  if (!g) return json(res, 404, { error: 'not found' });
+  const b = await readBody(req);
+  db.prepare(`UPDATE groups SET name=?,description=?,template=?,vars=?,sync_interval=?,auto_sync=?,updated_at=? WHERE id=?`)
+    .run(b.name ?? g.name, b.description ?? g.description, b.template ?? g.template,
+      b.vars !== undefined ? JSON.stringify(b.vars) : g.vars,
+      b.sync_interval ?? g.sync_interval, (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : g.auto_sync), now(), p.id);
+  json(res, 200, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id)));
+});
+
+route('DELETE', '/api/groups/:id', (req, res, p) => {
+  db.prepare('DELETE FROM groups WHERE id = ?').run(p.id);
+  json(res, 200, { ok: true });
+});
+
+// ---- servers ----
+route('GET', '/api/servers', (req, res) => {
+  const rows = db.prepare('SELECT * FROM servers ORDER BY group_id, name').all();
+  json(res, 200, rows.map(rowToServer));
+});
+
+/**
+ * 读取远端现有 HAProxy 配置（只读，不写入、不 reload）。
+ * 使用表单里尚未保存的 SSH 信息建立临时连接，因此新增服务器时无需先入库。
+ */
+route('POST', '/api/servers/inspect', async (req, res) => {
+  const b = await readBody(req);
+  const host = String(b.host || '').trim();
+  const username = String(b.username || '').trim();
+  const authType = b.auth_type === 'password' ? 'password' : 'key';
+  const configPath = String(b.config_path || '/etc/haproxy/haproxy.cfg').trim();
+
+  if (!host) return json(res, 400, { error: '请先填写主机地址' });
+  if (!username) return json(res, 400, { error: '请先填写 SSH 用户' });
+  if (!ssh.validateRemotePath(configPath)) {
+    return json(res, 400, { error: '配置路径无效：必须是绝对路径（如 /etc/haproxy/haproxy.cfg）且不能包含 ..' });
+  }
+  if (authType === 'password' && !String(b.password || '')) {
+    return json(res, 400, { error: '认证方式为密码时必须填写 SSH 密码' });
+  }
+  if (authType === 'key' && !String(b.key_path || '').trim()) {
+    return json(res, 400, { error: '认证方式为密钥时必须填写私钥路径' });
+  }
+
+  const tmp = {
+    host,
+    ssh_port: Number(b.ssh_port) || 22,
+    username,
+    auth_type: authType,
+    key_path: String(b.key_path || '').trim(),
+    password_enc: encryptSecret(String(b.password || '')),
+    config_path: configPath,
+  };
+
+  const read = await ssh.sshReadFileResult(tmp, configPath);
+  if (!read.ok) {
+    return json(res, 400, { error: read.error || '读取远端配置失败', kind: read.kind || '' });
+  }
+
+  const content = read.content;
+  const suggestions = inspect.suggestVars(content);
+  const summary = inspect.summarize(content);
+
+  // 组模板当前状态（用于提示是否会覆盖）
+  let groupInfo = null;
+  if (b.group_id) {
+    const g = db.prepare('SELECT id,name,template FROM groups WHERE id = ?').get(b.group_id);
+    if (g) groupInfo = { id: g.id, name: g.name, hasTemplate: !!String(g.template || '').trim() };
+  }
+
+  json(res, 200, {
+    content,
+    summary,
+    suggestions,
+    group: groupInfo,
+    serverVars: inspect.extractVars(content, suggestions),
+  });
+});
+
+route('POST', '/api/servers', async (req, res) => {
+  const b = await readBody(req);
+  const mode = b.management_mode === 'ssh' ? 'ssh' : 'probe';
+  if (!b.name || !b.group_id) return json(res, 400, { error: 'name, group_id required' });
+  if (mode === 'ssh' && (!b.host || !b.username)) {
+    return json(res, 400, { error: 'SSH 模式下必须填写主机地址和 SSH 用户' });
+  }
+  const g = db.prepare('SELECT id,name,template FROM groups WHERE id = ?').get(b.group_id);
+  if (!g) return json(res, 400, { error: 'group not found' });
+
+  // 导入远端配置作为分组模板（可选）
+  const wantImport = !!b.import_config && typeof b.template === 'string' && b.template.trim();
+  let importResult = null;
+  if (wantImport) {
+    const exists = !!String(g.template || '').trim();
+    if (exists && !b.overwrite_group_template) {
+      return json(res, 409, {
+        error: '该分组已有模板，请确认是否覆盖',
+        code: 'group_template_exists',
+        group_name: g.name,
+      });
+    }
+    db.prepare('UPDATE groups SET template = ?, updated_at = ? WHERE id = ?').run(b.template, now(), g.id);
+    importResult = { group_id: g.id, group_name: g.name, overwritten: exists };
+  }
+
+  const id = uid();
+  db.prepare(`INSERT INTO servers (id,group_id,name,host,ssh_port,username,auth_type,key_path,password_enc,config_path,service_name,reload_cmd,check_cmd,vars,extra_config,enabled,management_mode,created_at,updated_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(id, b.group_id, b.name, b.host || '', b.ssh_port || 22, b.username || '', b.auth_type || 'key',
+      b.key_path || '', mode === 'ssh' ? encryptSecret(b.password || '') : '', b.config_path || '/etc/haproxy/haproxy.cfg',
+      b.service_name || 'haproxy', b.reload_cmd || '', b.check_cmd || '', JSON.stringify(b.vars || {}),
+      b.extra_config || '', b.enabled === false ? 0 : 1, mode, now(), now());
+
+  const out = rowToServer(db.prepare('SELECT * FROM servers WHERE id = ?').get(id));
+
+  // 探针模式：自动生成一次性安装 Token，前端展示安装命令
+  if (mode === 'probe') {
+    probe.ensureProbeKey(id);
+    const panelUrl = String(b.panel_url || process.env.PUBLIC_PANEL_URL || '').trim();
+    const inst = probe.createInstallToken(id, panelUrl);
+    out.install = {
+      token: inst.token,
+      expires_at: inst.expires_at,
+      ttl_minutes: inst.ttl_minutes,
+      panel_url: panelUrl,
+    };
+  }
+
+  if (importResult) out.import = importResult;
+  json(res, 201, out);
+});
+
+route('GET', '/api/servers/:id', (req, res, p) => {
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  json(res, 200, rowToServer(s));
+});
+
+route('PUT', '/api/servers/:id', async (req, res, p) => {
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  const b = await readBody(req);
+  // 导入远端配置作为分组模板（可选）
+  let importResult = null;
+  if (b.import_config && typeof b.template === 'string' && b.template.trim()) {
+    const gid = b.group_id ?? s.group_id;
+    const g = db.prepare('SELECT id,name,template FROM groups WHERE id = ?').get(gid);
+    if (!g) return json(res, 400, { error: 'group not found' });
+    const exists = !!String(g.template || '').trim();
+    if (exists && !b.overwrite_group_template) {
+      return json(res, 409, {
+        error: '该分组已有模板，请确认是否覆盖',
+        code: 'group_template_exists',
+        group_name: g.name,
+      });
+    }
+    db.prepare('UPDATE groups SET template = ?, updated_at = ? WHERE id = ?').run(b.template, now(), g.id);
+    importResult = { group_id: g.id, group_name: g.name, overwritten: exists };
+  }
+
+  const newMode = b.management_mode === 'ssh' ? 'ssh' : (b.management_mode === 'probe' ? 'probe' : s.management_mode);
+  db.prepare(`UPDATE servers SET group_id=?,name=?,host=?,ssh_port=?,username=?,auth_type=?,key_path=?,password_enc=?,
+              config_path=?,service_name=?,reload_cmd=?,check_cmd=?,vars=?,extra_config=?,enabled=?,management_mode=?,updated_at=? WHERE id=?`)
+    .run(b.group_id ?? s.group_id, b.name ?? s.name, b.host ?? s.host, b.ssh_port ?? s.ssh_port,
+      b.username ?? s.username, b.auth_type ?? s.auth_type, b.key_path ?? s.key_path,
+      b.password !== undefined ? encryptSecret(b.password) : s.password_enc,
+      b.config_path ?? s.config_path, b.service_name ?? s.service_name, b.reload_cmd ?? s.reload_cmd,
+      b.check_cmd ?? s.check_cmd, b.vars !== undefined ? JSON.stringify(b.vars) : s.vars,
+      b.extra_config ?? s.extra_config, b.enabled !== undefined ? (b.enabled ? 1 : 0) : s.enabled,
+      newMode, now(), p.id);
+
+  // 探针模式下不保存 SSH 凭据
+  if (newMode === 'probe') {
+    db.prepare("UPDATE servers SET password_enc = '' WHERE id = ?").run(p.id);
+  }
+  // 切换到探针模式时，确保有可用 probe_key
+  if (newMode === 'probe' && !s.probe_key) {
+    probe.ensureProbeKey(p.id);
+  }
+  json(res, 200, rowToServer(db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id)));
+});
+
+route('DELETE', '/api/servers/:id', (req, res, p) => {
+  db.prepare('DELETE FROM servers WHERE id = ?').run(p.id);
+  json(res, 200, { ok: true });
+});
+
+/** 查看某服务器的探针凭据（管理员） */
+route('GET', '/api/servers/:id/probe-key', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  const key = probe.ensureProbeKey(p.id);
+  json(res, 200, { server_id: s.id, server_name: s.name, probe_key: key });
+});
+
+/** 生成一次性安装 Token（管理员） */
+route('POST', '/api/servers/:id/install-token', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  const b = await readBody(req).catch(() => ({}));
+  const panelUrl = String(b.panel_url || process.env.PUBLIC_PANEL_URL || '').trim();
+  try {
+    const inst = probe.createInstallToken(p.id, panelUrl,
+      Math.min(Number(b.ttl_minutes) || probe.INSTALL_TOKEN_TTL_MINUTES, 1440));
+    json(res, 200, inst);
+  } catch (e) {
+    json(res, e.status || 400, { error: String(e.message) });
+  }
+});
+
+route('POST', '/api/servers/:id/test', async (req, res, p) => {
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  json(res, 200, await ssh.sshTest(s));
+});
+
+// ---- preview / diff / sync ----
+route('GET', '/api/servers/:id/preview', (req, res, p) => {
+  try { json(res, 200, sync.previewConfig(p.id)); }
+  catch (e) { json(res, 400, { error: String(e.message) }); }
+});
+
+route('GET', '/api/servers/:id/remote-config', async (req, res, p) => {
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  // 探针模式：通过 agent 回传配置全文；SSH 模式：中心直接读取
+  if (sync.modeOf(s) === 'probe') {
+    try {
+      const rr = await sync.probeReadConfig(s, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
+      json(res, 200, { content: rr.content || s.last_config || '', mode: 'probe', syntax_ok: rr.syntax_ok !== false, syntax_output: rr.syntax_output || '' });
+    } catch (e) {
+      json(res, 200, { content: s.last_config || '', mode: 'probe', stale: true, error: String(e.message) });
+    }
+    return;
+  }
+  const c = await ssh.sshReadFile(s, s.config_path);
+  json(res, 200, { content: c, mode: 'ssh' });
+});
+
+route('GET', '/api/servers/:id/diff', async (req, res, p) => {
+  try { json(res, 200, await sync.checkRemote(p.id)); }
+  catch (e) { json(res, 500, { error: String(e.message) }); }
+});
+
+route('POST', '/api/servers/:id/sync', async (req, res, p) => {
+  const b = await readBody(req).catch(() => ({}));
+  try { json(res, 200, await sync.syncServer(p.id, { dryRun: b.dryRun, reload: b.reload, skipUnchanged: b.skipUnchanged })); }
+  catch (e) { json(res, 500, { error: String(e.message) }); }
+});
+
+route('POST', '/api/groups/:id/sync', async (req, res, p) => {
+  const b = await readBody(req).catch(() => ({}));
+  try { json(res, 200, await sync.syncGroup(p.id, { dryRun: b.dryRun, reload: b.reload, skipUnchanged: b.skipUnchanged })); }
+  catch (e) { json(res, 500, { error: String(e.message) }); }
+});
+
+route('POST', '/api/sync-all', async (req, res) => {
+  const b = await readBody(req).catch(() => ({}));
+  try { json(res, 200, await sync.syncAll({ dryRun: b.dryRun, reload: b.reload, skipUnchanged: b.skipUnchanged })); }
+  catch (e) { json(res, 500, { error: String(e.message) }); }
+});
+
+// ---- logs ----
+route('GET', '/api/logs', (req, res, p, url) => {
+  const limit = Math.min(Number(url.searchParams.get('limit') || 100), 500);
+  const serverId = url.searchParams.get('server_id');
+  const groupId = url.searchParams.get('group_id');
+  let sql = 'SELECT * FROM sync_logs WHERE 1=1';
+  const args = [];
+  if (serverId) { sql += ' AND server_id = ?'; args.push(serverId); }
+  if (groupId) { sql += ' AND group_id = ?'; args.push(groupId); }
+  sql += ' ORDER BY id DESC LIMIT ?';
+  args.push(limit);
+  const rows = db.prepare(sql).all(...args);
+  json(res, 200, rows.map(r => ({ ...r, changes: parseJson(r.changes, {}) })));
+});
+
+route('DELETE', '/api/logs', (req, res) => {
+  db.prepare('DELETE FROM sync_logs').run();
+  json(res, 200, { ok: true });
+});
+
+// ---- stats ----
+route('GET', '/api/stats', (req, res) => {
+  const g = db.prepare('SELECT COUNT(*) c FROM groups').get().c;
+  const s = db.prepare('SELECT COUNT(*) c FROM servers').get().c;
+  const e = db.prepare('SELECT COUNT(*) c FROM servers WHERE enabled = 1').get().c;
+  const recent = db.prepare('SELECT * FROM sync_logs ORDER BY id DESC LIMIT 10').all();
+  json(res, 200, { groups: g, servers: s, enabled_servers: e, recent_logs: recent });
+});
+
+// ---------------- server ----------------
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = url.pathname;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type,Authorization' });
+    res.end();
+    return;
+  }
+
+  if (pathname.startsWith('/api/')) {
+    // 登录相关接口无需鉴权
+    const publicPaths = ['/api/auth/login', '/api/auth/logout', '/api/auth/me',
+      '/api/probe/register', '/api/probe/poll'];
+    const isPublic = publicPaths.includes(pathname)
+      || /^\/api\/probe\/task\/[^/]+\/complete$/.test(pathname);
+    if (!isPublic && !checkAuth(req, url)) {
+      return json(res, 401, { error: 'unauthorized' });
+    }
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const m = r.re.exec(pathname);
+      if (!m) continue;
+      const params = {};
+      r.keys.forEach((k, i) => params[k] = decodeURIComponent(m[i + 1]));
+      try {
+        await r.handler(req, res, params, url);
+      } catch (e) {
+        if (!res.headersSent) json(res, 500, { error: String(e.message || e) });
+      }
+      return;
+    }
+    return json(res, 404, { error: 'no route' });
+  }
+
+  serveStatic(req, res, pathname);
+});
+
+// ---------------- bootstrap ----------------
+function bootstrap() {
+  const count = db.prepare('SELECT COUNT(*) c FROM users').get().c;
+  if (count === 0) {
+    const envUser = process.env.ADMIN_USER || 'admin';
+    const envPass = process.env.ADMIN_PASSWORD || '';
+    if (!envPass) {
+      console.error('WARNING: no user exists and ADMIN_PASSWORD is not set — panel login is disabled.');
+      console.error('         Set ADMIN_PASSWORD in the environment file, then restart.');
+    } else {
+      createUser(envUser, envPass, 'admin');
+      console.log(`Created initial admin user: ${envUser}`);
+    }
+  }
+  purgeSessions();
+  setInterval(purgeSessions, 3600 * 1000).unref();
+}
+
+bootstrap();
+
+server.listen(PORT, HOST, () => {
+  console.log(`HAProxy Panel listening on http://${HOST}:${PORT}`);
+  console.log(`Data dir: ${require('./db').DATA_DIR}`);
+  if (API_TOKEN) console.log('API_TOKEN enabled (bearer / ?token=)');
+});
+
+module.exports = { server };
+

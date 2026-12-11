@@ -1,0 +1,858 @@
+/* ============ API ============ */
+const TOKEN = localStorage.getItem('haproxy_token') || '';
+/** Agent 安装脚本地址（GitHub raw） */
+const AGENT_RAW_URL = 'https://raw.githubusercontent.com/Y4n9JX/haproxy-panel/main/agent/install.sh';
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  const res = await fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
+  const text = await res.text();
+  let data;
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
+  if (!res.ok) {
+    const err = new Error(data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    // 保留后端返回的结构化错误字段（如 409 的 code / group_name）
+    for (const k of ['code', 'group_name', 'details']) {
+      if (data[k] !== undefined) err[k] = data[k];
+    }
+    throw err;
+  }
+  return data;
+}
+const apiGet = p => api(p);
+const apiPost = (p, b) => api(p, { method: 'POST', body: JSON.stringify(b || {}) });
+const apiPut = (p, b) => api(p, { method: 'PUT', body: JSON.stringify(b || {}) });
+const apiDel = p => api(p, { method: 'DELETE' });
+
+/* ============ 客户端参数化（与服务端 src/inspect.js 的 parameterize 语义一致） ============ */
+window.__hapParameterize = function (content, selected) {
+  const enabled = new Set((selected || []).map(x => (x && x.group) ? x.group : x));
+  if (!enabled.size) return content;
+
+  const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+  const out = lines.map(raw => {
+    const code = raw.replace(/(^|\s)#.*$/, '').trim();
+    if (!code) return raw;
+    const kw = (code.match(/^([a-zA-Z][\w-]*)/) || [])[1] || '';
+    const lower = kw.toLowerCase();
+    const indent = (raw.match(/^\s*/) || [''])[0];
+
+    if (lower === 'server') {
+      const m = code.match(/^server\s+(\S+)\s+(\S+)(.*)$/);
+      if (!m) return raw;
+      const [, sname, addr, tail] = m;
+      const a = addr.replace(/^\[|\]$/g, '');
+      const idx = a.lastIndexOf(':');
+      const host = idx > 0 ? a.slice(0, idx) : a;
+      const port = idx > 0 ? a.slice(idx + 1) : '';
+      let newAddr = addr;
+      if (enabled.has('backend_host') && host) newAddr = newAddr.replace(host, '{{backend_host}}');
+      if (enabled.has('backend_port') && port) newAddr = newAddr.replace(port, '{{backend_port}}');
+      const newName = enabled.has('server_name') ? '{{server_name}}' : sname;
+      return indent + 'server ' + newName + ' ' + newAddr + tail;
+    }
+
+    if (lower === 'bind') {
+      const m = code.match(/^bind\s+(\S+)(.*)$/);
+      if (!m) return raw;
+      const [, addr, tail] = m;
+      const bm = addr.match(/^(\S*?):(\d+)$/);
+      if (!bm) return raw;
+      const host = bm[1], port = bm[2];
+      let newAddr = addr;
+      if (enabled.has('bind_port')) newAddr = newAddr.replace(port, '{{bind_port}}');
+      if (enabled.has('bind_host') && host) newAddr = newAddr.replace(host, '{{bind_host}}');
+      let newTail = tail;
+      if (enabled.has('crt_path')) {
+        newTail = newTail.replace(/(\bcrt(-list)?\s+)(\S+)/i, (all, pre, kind, path) => pre + '{{crt_path}}');
+      }
+      return indent + 'bind ' + newAddr + newTail;
+    }
+
+    if ((lower === 'crt' || lower === 'crt-list') && enabled.has('crt_path')) {
+      const m = code.match(/^crt(-list)?\s+(\S+)(.*)$/);
+      if (!m) return raw;
+      return indent + m[1] + ' {{crt_path}}' + m[3];
+    }
+
+    return raw;
+  });
+  return out.join('\n');
+};
+
+/* ============ state ============ */
+const state = { groups: [], servers: [], logs: [], stats: {}, view: 'overview', user: null };
+
+/* ============ utils ============ */
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function toast(msg, type = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  $('#toast-root').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, type === 'err' ? 6000 : 3200);
+}
+function fmtTime(t) {
+  if (!t) return '—';
+  const d = new Date(t);
+  return isNaN(d) ? t : d.toLocaleString('zh-CN', { hour12: false });
+}
+/** Agent 在线状态标签 */
+function agentTag(s) {
+  const online = s.agent_status === 'online';
+  const seen = s.last_seen ? fmtTime(s.last_seen) : '从未上线';
+  if (online) return '<span class="tag ok">在线</span> <span class="hint" style="margin-left:4px">最后在线 ' + seen + '</span>';
+  if (s.agent_status === 'offline') return '<span class="tag err">离线</span> <span class="hint" style="margin-left:4px">最后在线 ' + seen + '</span>';
+  if (s.has_last_config) return '<span class="tag warn">已读取配置</span> <span class="hint" style="margin-left:4px">Agent 未在线 · ' + seen + '</span>';
+  return '<span class="tag">未安装</span>';
+}
+
+function statusTag(s) {
+  if (s === 'ok') return '<span class="tag ok">成功</span>';
+  if (s === 'error') return '<span class="tag err">失败</span>';
+  if (s === 'skipped') return '<span class="tag">已跳过</span>';
+  if (s === 'partial') return '<span class="tag warn">部分成功</span>';
+  return '<span class="tag">' + esc(s || '—') + '</span>';
+}
+
+/* ============ modal ============ */
+function openModal(title, bodyHtml, footHtml) {
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="modal-bg"><div class="modal">
+    <div class="modal-head"><h3>${esc(title)}</h3><button class="x" data-close>×</button></div>
+    <div class="modal-body">${bodyHtml}</div>
+    ${footHtml ? `<div class="modal-foot">${footHtml}</div>` : ''}
+  </div></div>`;
+  root.querySelectorAll('[data-close]').forEach(b => b.onclick = closeModal);
+  root.querySelector('.modal-bg').onclick = e => { if (e.target.classList.contains('modal-bg')) closeModal(); };
+  return root.querySelector('.modal');
+}
+function closeModal() { $('#modal-root').innerHTML = ''; }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+
+/* ============ views ============ */
+async function loadAll() {
+  const [g, s, l, st] = await Promise.all([
+    apiGet('/api/groups'), apiGet('/api/servers'), apiGet('/api/logs?limit=100'), apiGet('/api/stats')
+  ]);
+  state.groups = g; state.servers = s; state.logs = l; state.stats = st;
+}
+
+function render() {
+  const root = $('#view-root');
+  const v = state.view;
+  if (v === 'overview') root.innerHTML = viewOverview();
+  else if (v === 'groups') root.innerHTML = viewGroups();
+  else if (v === 'servers') root.innerHTML = viewServers();
+  else if (v === 'logs') root.innerHTML = viewLogs();
+  bindView();
+}
+
+function viewOverview() {
+  const st = state.stats;
+  const total = state.servers.length;
+  const enabled = state.servers.filter(s => s.enabled).length;
+  const lastSync = state.logs.find(l => l.action === 'sync' || l.action === 'sync-all');
+  return `
+  <div class="cards">
+    <div class="card"><div class="lbl">分组</div><div class="num">${st.groups || 0}</div></div>
+    <div class="card"><div class="lbl">服务器</div><div class="num">${total}</div></div>
+    <div class="card"><div class="lbl">已启用</div><div class="num">${enabled}</div></div>
+    <div class="card"><div class="lbl">最近同步</div><div class="num" style="font-size:15px;padding-top:8px">${lastSync ? fmtTime(lastSync.created_at) : '—'}</div></div>
+  </div>
+  <div class="panel"><h3>按分组概览</h3>
+  ${state.groups.length ? state.groups.map(g => {
+    const ss = state.servers.filter(s => s.group_id === g.id);
+    return `<div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)">
+      <div style="flex:1"><b>${esc(g.name)}</b> <span class="mono" style="color:var(--fg3)">${esc(g.description || '')}</span></div>
+      <span class="tag">${ss.length} 台</span>
+      <button class="btn sm" onclick="openGroup('${g.id}')">管理</button>
+      <button class="btn sm" onclick="syncGroup('${g.id}')">同步</button>
+    </div>`;
+  }).join('') : '<div class="empty">还没有分组，先创建一个</div>'}
+  </div>`;
+}
+
+function viewGroups() {
+  return `
+  <div class="row" style="margin-bottom:14px">
+    <button class="btn primary" onclick="editGroup()">新建分组</button>
+  </div>
+  ${state.groups.length ? `<table>
+    <thead><tr><th>名称</th><th>描述</th><th>服务器</th><th>模板</th><th>操作</th></tr></thead>
+    <tbody>${state.groups.map(g => `<tr>
+      <td><b>${esc(g.name)}</b></td>
+      <td style="color:var(--fg2)">${esc(g.description || '—')}</td>
+      <td><span class="tag">${g.server_count}</span></td>
+      <td class="mono" style="color:var(--fg3)">${g.template ? esc(g.template.split('\n')[0].slice(0, 60)) + (g.template.length > 60 ? '…' : '') : '—'}</td>
+      <td class="row">
+        <button class="btn sm" onclick="openGroup('${g.id}')">打开</button>
+        <button class="btn sm" onclick="editGroup('${g.id}')">编辑</button>
+        <button class="btn sm" onclick="syncGroup('${g.id}')">同步</button>
+        <button class="btn sm danger" onclick="delGroup('${g.id}')">删除</button>
+      </td></tr>`).join('')}</tbody></table>`
+    : '<div class="empty">还没有分组</div>'}`;
+}
+
+function viewServers() {
+  const gname = id => (state.groups.find(g => g.id === id) || {}).name || '—';
+  return `
+  <div class="row" style="margin-bottom:14px">
+    <button class="btn primary" onclick="editServer()">添加服务器</button>
+  </div>
+  ${state.servers.length ? `<table>
+    <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>认证</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>
+    <tbody>${state.servers.map(s => `<tr>
+      <td><b>${esc(s.name)}</b>${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
+      <td><span class="tag">${esc(gname(s.group_id))}</span></td>
+      <td>${s.management_mode === 'ssh'
+          ? '<span class="mono">${esc(s.username)}@${esc(s.host)}:${s.ssh_port}</span>'
+          : '<span class="mono">探针</span>'}</td>
+      <td>${s.management_mode === 'ssh'
+          ? (s.auth_type === 'password' ? '密码' : '<span class="mono">SSH 密钥</span>')
+          : agentTag(s)}</td>
+      <td class="mono" style="color:var(--fg2)">${esc(s.config_path)}</td>
+      <td>${s.last_status ? statusTag(s.last_status) : '<span class="tag">未同步</span>'}</td>
+      <td style="color:var(--fg2)">${fmtTime(s.last_sync_at)}</td>
+      <td class="row">
+        ${s.management_mode === 'ssh' ? '' : `<button class="btn sm" onclick="showInstall('${s.id}')">安装命令</button>`}
+        <button class="btn sm" onclick="testServer('${s.id}')">测试</button>
+        <button class="btn sm" onclick="previewServer('${s.id}')">预览</button>
+        <button class="btn sm" onclick="diffServer('${s.id}')">差异</button>
+        <button class="btn sm primary" onclick="syncServer('${s.id}')">同步</button>
+        <button class="btn sm" onclick="editServer('${s.id}')">编辑</button>
+        <button class="btn sm danger" onclick="delServer('${s.id}')">删除</button>
+      </td></tr>`).join('')}</tbody></table>`
+    : '<div class="empty">还没有服务器</div>'}`;
+}
+
+function viewLogs() {
+  return `
+  <div class="row" style="margin-bottom:14px">
+    <button class="btn danger" onclick="clearLogs()">清空日志</button>
+  </div>
+  ${state.logs.length ? `<table>
+    <thead><tr><th>时间</th><th>对象</th><th>动作</th><th>状态</th><th>信息</th></tr></thead>
+    <tbody>${state.logs.map(l => `<tr>
+      <td style="white-space:nowrap;color:var(--fg2)">${fmtTime(l.created_at)}</td>
+      <td>${esc(l.server_name || l.group_name || '—')}</td>
+      <td class="mono">${esc(l.action)}</td>
+      <td>${statusTag(l.status)}</td>
+      <td style="color:var(--fg2)">${esc(l.message || '')}</td>
+    </tr>`).join('')}</tbody></table>`
+    : '<div class="empty">暂无日志</div>'}`;
+}
+
+function bindView() {}
+
+/* ============ actions ============ */
+window.openGroup = function (id) {
+  const g = state.groups.find(x => x.id === id);
+  if (!g) return;
+  const ss = state.servers.filter(s => s.group_id === id);
+  openModal('分组：' + g.name, `
+    <div class="grid2">
+      <div class="field"><label>描述</label><div>${esc(g.description || '—')}</div></div>
+      <div class="field"><label>服务器数</label><div>${ss.length}</div></div>
+    </div>
+    <div class="field"><label>组变量 (JSON)</label><pre class="config">${esc(JSON.stringify(g.vars, null, 2))}</pre></div>
+    <div class="field"><label>模板</label><pre class="config">${esc(g.template || '')}</pre></div>
+  `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="editGroup('${g.id}')">编辑模板</button>`);
+};
+
+window.editGroup = function (id) {
+  const g = id ? state.groups.find(x => x.id === id) : null;
+  const m = openModal(g ? '编辑分组' : '新建分组', `
+    <div class="field"><label>名称 *</label><input id="g-name" value="${esc(g?.name || '')}" placeholder="例如：生产环境-华东"></div>
+    <div class="field"><label>描述</label><input id="g-desc" value="${esc(g?.description || '')}"></div>
+    <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
+    <div class="field"><label>HAProxy 配置模板</label>
+      <textarea id="g-template" rows="16" placeholder="global&#10;    daemon&#10;    maxconn 20000&#10;&#10;defaults&#10;    mode http&#10;    timeout connect 5s">${esc(g?.template || DEFAULT_TEMPLATE)}</textarea>
+      <div class="hint">支持 {{ var }}、{{#if x}}…{{/if}}、{{#each list}}…{{/each}}。可用变量：server.name / server.host / group.name / 以及上面定义的组变量。</div>
+    </div>
+  `, `<button class="btn" data-close>取消</button><button class="btn primary" id="g-save">保存</button>`);
+
+  m.querySelector('#g-save').onclick = async () => {
+    const name = m.querySelector('#g-name').value.trim();
+    if (!name) return toast('名称不能为空', 'err');
+    let vars = {};
+    const vt = m.querySelector('#g-vars').value.trim();
+    if (vt) { try { vars = JSON.parse(vt); } catch { return toast('组变量 JSON 格式错误', 'err'); } }
+    const payload = { name, description: m.querySelector('#g-desc').value, vars, template: m.querySelector('#g-template').value };
+    try {
+      if (g) await apiPut('/api/groups/' + g.id, payload); else await apiPost('/api/groups', payload);
+      closeModal(); toast(g ? '分组已更新' : '分组已创建', 'ok'); await loadAll(); render();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+};
+
+window.delGroup = async function (id) {
+  const g = state.groups.find(x => x.id === id);
+  if (!confirm(`删除分组「${g?.name}」？其下 ${g?.server_count || 0} 台服务器也会被删除。`)) return;
+  try { await apiDel('/api/groups/' + id); toast('分组已删除', 'ok'); await loadAll(); render(); }
+  catch (e) { toast(e.message, 'err'); }
+};
+
+window.editServer = function (id) {
+  const s = id ? state.servers.find(x => x.id === id) : null;
+  const opts = state.groups.map(g => `<option value="${g.id}" ${s?.group_id === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
+  const mode = s ? (s.management_mode === 'ssh' ? 'ssh' : 'probe') : 'probe';
+  const m = openModal(s ? '编辑服务器' : '添加服务器', `
+    <div class="grid2">
+      <div class="field"><label>管理模式 *</label><select id="s-mode">
+        <option value="probe" ${mode === 'probe' ? 'selected' : ''}>探针模式（推荐：目标机装 Agent，Agent 主动连面板）</option>
+        <option value="ssh" ${mode === 'ssh' ? 'selected' : ''}>SSH 模式（面板主动 SSH 到目标机）</option>
+      </select>
+        <div class="hint">探针模式下<b>无需在目标机开放 SSH 给面板</b>，由 Agent 主动回连，并自动读取现有 haproxy.cfg。</div>
+      </div>
+      <div class="field"><label>分组 *</label><select id="s-group">${opts || '<option value="">请先创建分组</option>'}</select></div>
+      <div class="field"><label>名称 *</label><input id="s-name" value="${esc(s?.name || '')}" placeholder="lb-hk-01"></div>
+    </div>
+    <div id="s-ssh-block" class="grid2" ${mode === 'ssh' ? '' : 'style="display:none"'}>
+      <div class="field"><label>主机 *</label><input id="s-host" value="${esc(s?.host || '')}" placeholder="10.0.0.11 或 hk1.example.com"></div>
+      <div class="field"><label>SSH 端口</label><input id="s-port" type="number" value="${s?.ssh_port || 22}"></div>
+      <div class="field"><label>SSH 用户 *</label><input id="s-user" value="${esc(s?.username || '')}" placeholder="root"></div>
+      <div class="field"><label>认证方式</label><select id="s-auth">
+        <option value="key" ${s?.auth_type !== 'password' ? 'selected' : ''}>SSH 私钥</option>
+        <option value="password" ${s?.auth_type === 'password' ? 'selected' : ''}>密码</option>
+      </select></div>
+      <div class="field"><label>私钥路径（认证方式为密钥时填）</label><input id="s-key" class="mono" value="${esc(s?.key_path || '')}" placeholder="C:/Users/Gao/.ssh/id_ed25519"></div>
+      <div class="field"><label>密码（认证方式为密码时填）</label><input id="s-pass" type="password" value=""></div>
+    </div>
+    <div class="grid2">
+      <div class="field"><label>HAProxy 配置路径</label><input id="s-cfg" class="mono" value="${esc(s?.config_path || '/etc/haproxy/haproxy.cfg')}"></div>
+      <div class="field"><label>服务名</label><input id="s-svc" value="${esc(s?.service_name || 'haproxy')}"></div>
+    </div>
+
+    <div class="panel" id="s-read-panel">
+      <h3>读取远端现有配置</h3>
+      <div class="hint" style="margin-bottom:10px">
+        填写上面的主机 / SSH 用户 / 认证信息后点「读取远端配置」。这是<b>只读</b>操作：只读取远端 haproxy.cfg 并解析，不会写入文件，也不会 reload 服务。
+      </div>
+      <div class="hint" style="margin-bottom:10px" id="s-probe-tip">
+        <b>探针模式说明：</b>添加服务器后<b>不会立即读取</b>配置。需要在目标机安装 Agent，Agent 注册成功后会自动读取该机现有的 haproxy.cfg 并入库。
+      </div>
+      <div class="row">
+        <button class="btn primary" id="s-read">读取远端配置</button>
+        <span id="s-read-state" class="hint"></span>
+      </div>
+      <div id="s-read-box" style="margin-top:12px"></div>
+    </div>
+
+    <div class="field"><label>重载命令（留空则用 systemctl reload &lt;服务名&gt;）</label><input id="s-reload" class="mono" value="${esc(s?.reload_cmd || '')}" placeholder="systemctl reload haproxy"></div>
+    <div class="field"><label>服务器变量 (JSON，覆盖组变量)</label><textarea id="s-vars" rows="3" placeholder='{"upstream_port":8080}'>${esc(JSON.stringify(s?.vars || {}, null, 2))}</textarea></div>
+    <div class="field"><label>追加到配置末尾的片段（可选）</label><textarea id="s-extra" rows="4" placeholder="listen stats&#10;    bind :8404">${esc(s?.extra_config || '')}</textarea></div>
+  `, `<button class="btn" data-close>取消</button><button class="btn primary" id="s-save">保存</button>`);
+
+  // ---- 管理模式联动 ----
+  function applyMode() {
+    const md = m.querySelector('#s-mode').value;
+    const sshBlock = m.querySelector('#s-ssh-block');
+    const readPanel = m.querySelector('#s-read-panel');
+    const probeTip = m.querySelector('#s-probe-tip');
+    const isSsh = md === 'ssh';
+    if (sshBlock) sshBlock.style.display = isSsh ? '' : 'none';
+    if (readPanel) readPanel.style.display = isSsh ? '' : 'none';
+    if (probeTip) probeTip.style.display = isSsh ? 'none' : '';
+  }
+  m.querySelector('#s-mode').onchange = applyMode;
+  applyMode();
+
+  // ---- 读取远端配置 ----
+  const readState = m.querySelector('#s-read-state');
+  const readBox = m.querySelector('#s-read-box');
+  let imported = null; // { template, content, suggestions, selected:Set }
+
+  function currentSshPayload() {
+    return {
+      host: m.querySelector('#s-host').value.trim(),
+      ssh_port: Number(m.querySelector('#s-port').value) || 22,
+      username: m.querySelector('#s-user').value.trim(),
+      auth_type: m.querySelector('#s-auth').value,
+      key_path: m.querySelector('#s-key').value.trim(),
+      password: m.querySelector('#s-pass').value,
+      config_path: m.querySelector('#s-cfg').value.trim(),
+      group_id: m.querySelector('#s-group').value,
+    };
+  }
+
+  function renderSuggestions(r) {
+    const groups = r.suggestions || [];
+    if (!groups.length) {
+      return '<div class="hint">未发现可参数化的字面量（没有 server / bind / crt 行）。可以把配置原样作为模板导入。</div>';
+    }
+    return groups.map(g => {
+      const vals = (g.values || []).join(', ');
+      const more = g.count > (g.values || []).length ? ` (+ ${g.count - g.values.length} 项)` : '';
+      return `<label class="row" style="gap:8px;margin:4px 0;align-items:flex-start">
+        <input type="checkbox" class="sug" value="${g.group}" checked>
+        <span><b class="mono">{{${g.name}}}</b> <span class="tag">${g.count} 处</span>
+        <div class="hint mono">${esc(vals)}${esc(more)}</div>
+        <div class="hint">${esc((g.reasons || []).join('；'))}</div></span>
+      </label>`;
+    }).join('');
+  }
+
+  function recomputeTemplate() {
+    if (!imported) return;
+    const picked = Array.from(m.querySelectorAll('.sug:checked')).map(x => x.value);
+    imported.selected = new Set(picked);
+    imported.template = imported.parameterize(imported.content, picked);
+    const tv = m.querySelector('#s-import-template');
+    if (tv) tv.value = imported.template;
+    // 同步服务器变量里的默认值
+    const varsBox = m.querySelector('#s-vars');
+    if (varsBox && imported.serverVars && Object.keys(imported.serverVars).length) {
+      try {
+        const cur = varsBox.value.trim() ? JSON.parse(varsBox.value) : {};
+        for (const [k, v] of Object.entries(imported.serverVars)) {
+          if (cur[k] === undefined) cur[k] = v;
+        }
+        varsBox.value = JSON.stringify(cur, null, 2);
+      } catch (e) { /* 忽略 JSON 错误，交给保存时校验 */ }
+    }
+  }
+
+  m.querySelector('#s-read').onclick = async () => {
+    const payload = currentSshPayload();
+    if (!payload.host) return toast('请先填写主机地址', 'err');
+    if (!payload.username) return toast('请先填写 SSH 用户', 'err');
+    if (payload.auth_type === 'password' && !payload.password) return toast('请填写 SSH 密码', 'err');
+    if (payload.auth_type === 'key' && !payload.key_path) return toast('请填写私钥路径', 'err');
+    readState.textContent = '正在通过 SSH 读取远端配置…';
+    readBox.innerHTML = '';
+    m.querySelector('#s-read').disabled = true;
+    try {
+      const r = await apiPost('/api/servers/inspect', payload);
+      readState.textContent = '';
+      const g = r.summary || {};
+      const groupWarn = r.group && r.group.hasTemplate
+        ? `<div class="login-err" style="margin-bottom:10px">分组「${esc(r.group.name)}」已有模板，导入时会覆盖它（保存时会二次确认）。</div>`
+        : '';
+      readBox.innerHTML = `
+        ${groupWarn}
+        <div class="row" style="margin-bottom:8px">
+          <span class="tag ok">读取成功</span>
+          <span class="tag">${g.lines || 0} 行</span>
+          <span class="tag">frontend: ${(g.frontends || []).length}</span>
+          <span class="tag">backend: ${(g.backends || []).length}</span>
+          <span class="tag">listen: ${(g.listens || []).length}</span>
+          <span class="tag">bind: ${g.binds || 0}</span>
+          <span class="tag">server: ${g.backendServers || 0}</span>
+        </div>
+        <div class="field"><label>可参数化的字面量（勾选后替换成 {{变量}}）</label>${renderSuggestions(r)}</div>
+        <div class="field"><label>远端配置原文（只读预览）</label>
+          <textarea id="s-raw" class="mono" rows="12" readonly>${esc(r.content)}</textarea></div>
+        <div class="field"><label>参数化后的模板预览（将保存为分组模板）</label>
+          <textarea id="s-import-template" class="mono" rows="12"></textarea></div>
+        <div class="field"><label>导入方式</label>
+          <label class="row" style="gap:8px;margin:4px 0"><input type="radio" name="s-import" value="group" checked>
+            <span>导入为该分组的模板（<b>会同步到同组其它服务器</b>）</span></label>
+          <label class="row" style="gap:8px;margin:4px 0"><input type="radio" name="s-import" value="none">
+            <span>不导入模板（只保存这台服务器，远端配置保持不动）</span></label>
+        </div>`;
+
+      imported = {
+        content: r.content,
+        suggestions: r.suggestions || [],
+        serverVars: r.serverVars || {},
+        parameterize: window.__hapParameterize,
+        template: r.content,
+        selected: new Set((r.suggestions || []).map(x => x.group)),
+      };
+      // 首次生成模板
+      const picked = imported.suggestions.map(x => x.group);
+      imported.template = window.__hapParameterize(r.content, picked);
+      m.querySelector('#s-import-template').value = imported.template;
+      // 自动填充服务器变量默认值
+      const varsBox = m.querySelector('#s-vars');
+      if (varsBox && Object.keys(imported.serverVars).length) {
+        try {
+          const cur = varsBox.value.trim() ? JSON.parse(varsBox.value) : {};
+          for (const [k, v] of Object.entries(imported.serverVars)) if (cur[k] === undefined) cur[k] = v;
+          varsBox.value = JSON.stringify(cur, null, 2);
+        } catch (e) { /* ignore */ }
+      }
+      m.querySelectorAll('.sug').forEach(cb => cb.onchange = recomputeTemplate);
+      toast('远端配置读取成功', 'ok');
+    } catch (e) {
+      readState.textContent = '';
+      readBox.innerHTML = `<div class="login-err">${esc(e.message || '读取失败')}</div>`;
+      toast(e.message || '读取失败', 'err');
+    } finally {
+      m.querySelector('#s-read').disabled = false;
+    }
+  };
+
+  m.querySelector('#s-save').onclick = async () => {
+    const name = m.querySelector('#s-name').value.trim();
+    const host = m.querySelector('#s-host').value.trim();
+    const username = m.querySelector('#s-user').value.trim();
+    const group_id = m.querySelector('#s-group').value;
+    const mode = m.querySelector('#s-mode').value;
+    if (!name || !group_id) return toast('分组 / 名称 为必填', 'err');
+    if (mode === 'ssh' && (!host || !username)) return toast('SSH 模式下主机 / SSH 用户 为必填', 'err');
+    let vars = {};
+    const vt = m.querySelector('#s-vars').value.trim();
+    if (vt) { try { vars = JSON.parse(vt); } catch { return toast('服务器变量 JSON 格式错误', 'err'); } }
+    const payload = {
+      group_id, name, host, username,
+      management_mode: mode,
+      ssh_port: Number(m.querySelector('#s-port').value) || 22,
+      auth_type: m.querySelector('#s-auth').value,
+      key_path: m.querySelector('#s-key').value.trim(),
+      password: m.querySelector('#s-pass').value || undefined,
+      config_path: m.querySelector('#s-cfg').value.trim(),
+      service_name: m.querySelector('#s-svc').value.trim(),
+      reload_cmd: m.querySelector('#s-reload').value.trim(),
+      vars,
+      extra_config: m.querySelector('#s-extra').value,
+    };
+    const importMode = m.querySelector('input[name="s-import"]:checked');
+    if (importMode && importMode.value === 'group' && imported) {
+      payload.import_config = true;
+      payload.template = m.querySelector('#s-import-template').value;
+    }
+    try {
+      let res;
+      try {
+        res = s ? await apiPut('/api/servers/' + s.id, payload) : await apiPost('/api/servers', payload);
+      } catch (e) {
+        // 分组已有模板 -> 需要用户确认覆盖
+        if (e.status === 409 && e.code === 'group_template_exists') {
+          if (!confirm(`分组「${e.group_name || ''}」已有模板，确定用刚读取的远端配置覆盖它吗？
+（覆盖后同组其它服务器同步时会使用新模板）`)) return;
+          payload.overwrite_group_template = true;
+          res = s ? await apiPut('/api/servers/' + s.id, payload) : await apiPost('/api/servers', payload);
+        } else throw e;
+      }
+      const wasNew = !s;
+      closeModal();
+      toast(res && res.import ? ('已保存，并导入分组模板到「' + res.import.group_name + '」') : (s ? '服务器已更新' : '服务器已添加'), 'ok');
+      await loadAll(); render();
+      if (res && res.install && res.install.token) showInstallModal(res, wasNew);
+    } catch (e) { toast(e.message, 'err'); }
+  };
+};
+
+/**
+ * 生成 Agent 安装命令弹窗
+ * @param {object} server 服务端返回的 server 对象（含 install.token）
+ * @param {boolean} isNew 是否为新建
+ */
+function showInstallModal(server, isNew) {
+  const token = server.install && server.install.token;
+  const panelUrl = (server.install && server.install.panel_url) || location.origin;
+  const cmd = `curl -fsSL ${AGENT_RAW_URL} | bash -s -- --panel ${panelUrl} --token ${token}`;
+  openModal('在目标服务器安装 Agent（探针）', `
+    <div class="hint" style="margin-bottom:12px">
+      ${isNew
+        ? '服务器已添加。请在目标服务器上执行下面的命令安装 Agent。<b>Agent 注册成功后会自动读取该机现有的 haproxy.cfg 并入库</b>。'
+        : '已生成一次性安装 Token。请在目标服务器上执行下面的命令安装 Agent。'}
+    </div>
+    <div class="field"><label>面板地址</label><input class="mono" readonly value="${esc(panelUrl)}"></div>
+    <div class="field"><label>安装命令</label>
+      <textarea class="mono" rows="4" readonly>${esc(cmd)}</textarea>
+      <div class="hint">Token 有效期 ${server.install.ttl_minutes || 30} 分钟，<b>只能使用一次</b>。过期后请重新生成。</div>
+    </div>
+    <div class="field"><label>手动启动方式（不走 systemd 时）</label>
+      <textarea class="mono" rows="3" readonly>node haproxy-agent.js --panel ${esc(panelUrl)} --token ${esc(token)}</textarea>
+    </div>
+  `, `<button class="btn" data-close>关闭</button>`);
+}
+
+window.showInstall = async function (id) {
+  try {
+    const r = await apiPost('/api/servers/' + id + '/install-token', {});
+    const s = state.servers.find(x => x.id === id) || { id, name: r.server_name || id };
+    showInstallModal({ id, install: { token: r.token, ttl_minutes: r.ttl_minutes, panel_url: r.panel_url || location.origin } }, false);
+  } catch (e) { toast(e.message || '生成安装 Token 失败', 'err'); }
+};
+
+window.delServer = async function (id) {
+  const s = state.servers.find(x => x.id === id);
+  if (!confirm(`删除服务器「${s?.name}」？`)) return;
+  try { await apiDel('/api/servers/' + id); toast('已删除', 'ok'); await loadAll(); render(); }
+  catch (e) { toast(e.message, 'err'); }
+};
+
+window.testServer = async function (id) {
+  toast('正在测试连接…');
+  try {
+    const r = await apiPost('/api/servers/' + id + '/test', {});
+    openModal('连接测试：' + (state.servers.find(s => s.id === id) || {}).name, `
+      <div class="grid2">
+        <div class="field"><label>结果</label><div>${r.ok ? '<span class="tag ok">连通</span>' : '<span class="tag err">失败</span>'}</div></div>
+        <div class="field"><label>耗时</label><div>${r.ms} ms</div></div>
+        <div class="field"><label>主机名</label><div class="mono">${esc(r.hostname || '—')}</div></div>
+        <div class="field"><label>HAProxy 版本</label><div class="mono">${esc(r.version || '—')}</div></div>
+      </div>
+      <pre class="config">${esc(r.output || '')}</pre>`,
+      `<button class="btn" data-close>关闭</button>`);
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+window.previewServer = async function (id) {
+  try {
+    const r = await apiGet('/api/servers/' + id + '/preview');
+    openModal('配置预览：' + r.server.name, `
+      <div class="field"><label>目标路径：${esc(r.server.config_path)}</label></div>
+      <pre class="config">${esc(r.content)}</pre>`,
+      `<button class="btn" data-close>关闭</button>`);
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+window.diffServer = async function (id) {
+  toast('正在拉取远端配置…');
+  try {
+    const r = await apiGet('/api/servers/' + id + '/diff');
+    const add = r.diff.added.map(l => `<div class="diff-add">+ ${esc(l)}</div>`).join('') || '<div class="hint">无新增行</div>';
+    const del = r.diff.removed.map(l => `<div class="diff-del">- ${esc(l)}</div>`).join('') || '<div class="hint">无删除行</div>';
+    openModal('配置差异', `
+      <div class="row" style="margin-bottom:12px">
+        <span class="tag ${r.identical ? 'ok' : 'warn'}">${r.identical ? '与远端一致' : '存在差异'}</span>
+        <span class="tag ${r.syntaxOk ? 'ok' : 'err'}">语法检查：${r.syntaxOk ? '通过' : '失败'}</span>
+      </div>
+      <div class="field"><label>新增</label>${add}</div>
+      <div class="field"><label>删除</label>${del}</div>
+      ${r.syntaxOutput ? `<div class="field"><label>远端语法检查输出</label><pre class="config">${esc(r.syntaxOutput)}</pre></div>` : ''}
+    `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="syncServer('${id}')">立即同步</button>`);
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+window.syncServer = async function (id) {
+  try {
+    const r = await apiPost('/api/servers/' + id + '/sync', {});
+    if (r.ok) toast('同步成功：' + (r.reloadMsg || ''), 'ok');
+    else toast('同步失败：' + (r.error || ''), 'err');
+    await loadAll(); render();
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+window.syncGroup = async function (id) {
+  toast('正在批量同步…');
+  try {
+    const r = await apiPost('/api/groups/' + id + '/sync', {});
+    const ok = r.results.filter(x => x.ok).length;
+    openModal('批量同步结果', `<table><thead><tr><th>服务器</th><th>结果</th><th>详情</th></tr></thead><tbody>
+      ${r.results.map(x => `<tr><td>${esc(x.server)}</td><td>${x.ok ? '<span class="tag ok">成功</span>' : '<span class="tag err">失败</span>'}</td>
+      <td style="color:var(--fg2)">${esc(x.error || x.reloadMsg || (x.skipped ? '无变化，跳过' : ''))}</td></tr>`).join('')}
+      </tbody></table>`, `<button class="btn" data-close>关闭</button>`);
+    toast(`同步完成：成功 ${ok}/${r.total}`, ok === r.total ? 'ok' : 'warn');
+    await loadAll(); render();
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+window.clearLogs = async function () {
+  if (!confirm('确定清空所有同步日志？')) return;
+  try { await apiDel('/api/logs'); toast('日志已清空', 'ok'); await loadAll(); render(); }
+  catch (e) { toast(e.message, 'err'); }
+};
+
+/* ============ topbar user ============ */
+function updateTopbar() {
+  const el = document.getElementById('whoami');
+  if (el && state.user) el.textContent = state.user.username;
+  const admin = state.user && state.user.role === 'admin';
+  const mgr = document.querySelector('#userdrop .item[onclick="openUsers()"]');
+  if (mgr) mgr.style.display = admin ? '' : 'none';
+}
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = document.getElementById('btn-user');
+  const drop = document.getElementById('userdrop');
+  if (btn && drop) {
+    btn.onclick = e => { e.stopPropagation(); drop.classList.toggle('open'); };
+    document.addEventListener('click', () => drop.classList.remove('open'));
+  }
+});
+
+/* ============ boot ============ */
+const DEFAULT_TEMPLATE = `global
+    daemon
+    maxconn 20000
+    stats socket /var/run/haproxy.sock mode 660 level admin
+
+defaults
+    mode http
+    log global
+    option httplog
+    timeout connect 5s
+    timeout client 30s
+    timeout server 30s
+    timeout http-request 10s
+
+{{#each upstreams}}
+frontend {{ this.name }}
+    bind *:{{ this.port }}
+    default_backend {{ this.name }}_be
+
+backend {{ this.name }}_be
+    balance roundrobin
+    option httpchk GET /healthz
+{{#each this.servers}}
+    server {{ this.name }} {{ this.addr }}:{{ this.port }} check inter 3s fall 3 rise 2
+{{/each}}
+{{/each}}
+`;
+
+document.querySelectorAll('.tab').forEach(t => {
+  t.onclick = () => {
+    document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+    t.classList.add('active');
+    state.view = t.dataset.view;
+    render();
+  };
+});
+
+$('#btn-sync-all').onclick = async () => {
+  if (!confirm('同步所有已启用的服务器？此操作会改写远端 haproxy.cfg 并 reload。')) return;
+  toast('正在全量同步…');
+  try {
+    const r = await apiPost('/api/sync-all', {});
+    const ok = r.results.filter(x => x.ok).length;
+    toast(`全量同步完成：成功 ${ok}/${r.total}`, ok === r.total ? 'ok' : 'warn');
+    await loadAll(); render();
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+$('#btn-sync-all-dry').onclick = async () => {
+  toast('正在计算全部差异…');
+  try {
+    const r = await apiPost('/api/sync-all', { dryRun: true });
+    const rows = r.results.map(x => ({
+      s: x.server,
+      ch: (x.diff?.added || []).length + (x.diff?.removed || []).length,
+      add: (x.diff?.added || []).length, del: (x.diff?.removed || []).length,
+    }));
+    openModal('全量差异预览（未写入）', `<table><thead><tr><th>服务器</th><th>新增行</th><th>删除行</th><th>状态</th></tr></thead><tbody>
+      ${rows.map(x => `<tr><td>${esc(x.s)}</td><td>${x.add}</td><td>${x.del}</td>
+      <td>${x.ch ? '<span class="tag warn">有差异</span>' : '<span class="tag ok">一致</span>'}</td></tr>`).join('')}
+      </tbody></table>`, `<button class="btn" data-close>关闭</button>`);
+    await loadAll(); render();
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+/* ============ login ============ */
+function showLogin(msg) {
+  document.body.classList.add('logged-out');
+  $('#topbar').style.display = 'none';
+  $('#view-root').innerHTML = `
+  <div class="login-wrap">
+    <form class="login-box" id="login-form">
+      <div class="login-logo">⬢</div>
+      <h2>HAProxy 管理面板</h2>
+      <p class="login-sub">请登录以管理各服务器的 HAProxy 配置</p>
+      ${msg ? `<div class="login-err">${esc(msg)}</div>` : ''}
+      <label>用户名</label>
+      <input id="login-user" autocomplete="username" autofocus placeholder="admin">
+      <label>密码</label>
+      <input id="login-pass" type="password" autocomplete="current-password" placeholder="••••••••">
+      <button class="btn primary" type="submit" style="width:100%;margin-top:14px;padding:9px">登 录</button>
+    </form>
+  </div>`;
+  const form = $('#login-form');
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const btn = form.querySelector('button');
+    btn.disabled = true;
+    try {
+      await apiPost('/api/auth/login', {
+        username: $('#login-user').value.trim(),
+        password: $('#login-pass').value,
+      });
+      location.reload();
+    } catch (err) {
+      btn.disabled = false;
+      showLogin(err.message);
+    }
+  };
+}
+
+async function logout() {
+  try { await apiPost('/api/auth/logout', {}); } catch {}
+  localStorage.removeItem('haproxy_token');
+  location.reload();
+}
+
+/* ============ users ============ */
+async function openUsers() {
+  let users = [];
+  try { users = await apiGet('/api/users'); } catch (e) { toast(e.message, 'err'); return; }
+  openModal('用户管理', `
+  <table><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>最后登录</th><th>操作</th></tr></thead>
+  <tbody>${users.map(u => `<tr>
+    <td><b>${esc(u.username)}</b></td>
+    <td>${u.role === 'admin' ? '<span class="tag ok">管理员</span>' : '<span class="tag">只读</span>'}</td>
+    <td>${u.enabled ? '<span class="tag ok">启用</span>' : '<span class="tag err">禁用</span>'}</td>
+    <td style="color:var(--fg3)">${fmtTime(u.last_login_at)}</td>
+    <td class="row">
+      <button class="btn sm" onclick="resetUserPass('${u.id}','${esc(u.username)}')">重置密码</button>
+      <button class="btn sm danger" onclick="delUser('${u.id}','${esc(u.username)}')">删除</button>
+    </td></tr>`).join('')}</tbody></table>
+  <div class="row" style="margin-top:14px">
+    <input id="nu-name" placeholder="新用户名" style="max-width:160px">
+    <input id="nu-pass" type="password" placeholder="密码（至少6位）" style="max-width:180px">
+    <select id="nu-role" style="max-width:110px"><option value="admin">管理员</option><option value="viewer">只读</option></select>
+    <button class="btn primary" onclick="addUser()">添加用户</button>
+  </div>`, '<button class="btn" data-close>关闭</button>');
+}
+
+async function addUser() {
+  try {
+    await apiPost('/api/users', {
+      username: $('#nu-name').value.trim(),
+      password: $('#nu-pass').value,
+      role: $('#nu-role').value,
+    });
+    toast('用户已创建', 'ok');
+    closeModal();
+    openUsers();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function resetUserPass(id, name) {
+  const pwd = prompt('为 ' + name + ' 设置新密码（至少6位）：');
+  if (!pwd) return;
+  try {
+    await apiPut('/api/users/' + id, { password: pwd });
+    toast('密码已重置', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function delUser(id, name) {
+  if (!confirm('删除用户 ' + name + '？')) return;
+  try {
+    await apiDel('/api/users/' + id);
+    toast('已删除', 'ok');
+    closeModal();
+    openUsers();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function changeMyPassword() {
+  const oldPwd = prompt('当前密码：');
+  if (!oldPwd) return;
+  const newPwd = prompt('新密码（至少6位）：');
+  if (!newPwd) return;
+  try {
+    await apiPost('/api/auth/password', { old_password: oldPwd, new_password: newPwd });
+    toast('密码已修改', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+/* ============ boot ============ */
+(async function boot() {
+  try {
+    const me = await apiGet('/api/auth/me');
+    state.user = me.user;
+    document.body.classList.remove('logged-out');
+    await loadAll();
+    render();
+    updateTopbar();
+  } catch (e) {
+    if (e.status === 401) { showLogin(); return; }
+    showLogin(e.message);
+  }
+})();

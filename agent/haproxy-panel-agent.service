@@ -1,0 +1,18 @@
+[Unit]
+Description=HAProxy Panel Agent (probe mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env node /opt/haproxy-panel/haproxy-agent.js --panel http://127.0.0.1:8787 --state /etc/haproxy-panel
+Restart=always
+RestartSec=5
+User=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

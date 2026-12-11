@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HAProxy Panel</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar" id="topbar">
+  <div class="brand"><span class="logo">⬢</span> HAProxy Panel</div>
+  <nav class="tabs">
+    <button class="tab active" data-view="overview">总览</button>
+    <button class="tab" data-view="groups">分组</button>
+    <button class="tab" data-view="servers">服务器</button>
+    <button class="tab" data-view="logs">同步日志</button>
+  </nav>
+  <div class="actions">
+    <button id="btn-sync-all" class="btn primary">全部同步</button>
+    <button id="btn-sync-all-dry" class="btn">预览全部差异</button>
+    <div class="usermenu">
+      <button id="btn-user" class="btn sm">👤 <span id="whoami">…</span> ▾</button>
+      <div class="userdrop" id="userdrop">
+        <button class="item" onclick="openUsers()">用户管理</button>
+        <button class="item" onclick="changeMyPassword()">修改密码</button>
+        <button class="item danger" onclick="logout()">退出登录</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main id="view-root"><div class="loading">加载中…</div></main>
+
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+<script src="/app.js"></script>
+</body>
+</html>

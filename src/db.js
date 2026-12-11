@@ -1,0 +1,303 @@
+const { DatabaseSync } = require('node:sqlite');
+const path = require('node:path');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const db = new DatabaseSync(path.join(DATA_DIR, 'haproxy-panel.db'));
+db.exec('PRAGMA journal_mode = WAL');
+db.exec('PRAGMA foreign_keys = ON');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS groups (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL UNIQUE,
+  description   TEXT DEFAULT '',
+  template      TEXT DEFAULT '',
+  vars          TEXT DEFAULT '{}',
+  sync_interval INTEGER DEFAULT 0,
+  auto_sync     INTEGER DEFAULT 0,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS servers (
+  id            TEXT PRIMARY KEY,
+  group_id      TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  name          TEXT NOT NULL,
+  host          TEXT NOT NULL,
+  ssh_port      INTEGER DEFAULT 22,
+  username      TEXT NOT NULL,
+  auth_type     TEXT NOT NULL DEFAULT 'key',
+  key_path      TEXT DEFAULT '',
+  password_enc  TEXT DEFAULT '',
+  config_path   TEXT DEFAULT '/etc/haproxy/haproxy.cfg',
+  service_name  TEXT DEFAULT 'haproxy',
+  reload_cmd    TEXT DEFAULT '',
+  check_cmd     TEXT DEFAULT '',
+  vars          TEXT DEFAULT '{}',
+  extra_config  TEXT DEFAULT '',
+  enabled       INTEGER DEFAULT 1,
+  last_sync_at  TEXT,
+  last_status   TEXT,
+  probe_key     TEXT DEFAULT '',
+  last_seen     TEXT,
+  last_config   TEXT DEFAULT '',
+  last_config_at TEXT,
+  agent_status  TEXT,
+  agent_info    TEXT DEFAULT '',
+  agent_version TEXT DEFAULT '',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  UNIQUE(group_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS sync_logs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id   TEXT,
+  server_name TEXT,
+  group_id    TEXT,
+  group_name  TEXT,
+  action      TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  message     TEXT DEFAULT '',
+  changes     TEXT DEFAULT '',
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  username      TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'admin',
+  enabled       INTEGER DEFAULT 1,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  last_login_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token      TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  ip         TEXT DEFAULT '',
+  user_agent TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS probe_tasks (
+  id          TEXT PRIMARY KEY,
+  server_id   TEXT NOT NULL,
+  server_name TEXT,
+  group_id    TEXT,
+  kind        TEXT NOT NULL,
+  payload     TEXT DEFAULT '{}',
+  status      TEXT NOT NULL DEFAULT 'pending',
+  result      TEXT DEFAULT '',
+  error       TEXT DEFAULT '',
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS probe_installs (
+  id          TEXT PRIMARY KEY,
+  server_id   TEXT NOT NULL,
+  token_hash  TEXT NOT NULL DEFAULT '',
+  panel_url   TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL,
+  expires_at  TEXT,
+  used_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_servers_group ON servers(group_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_server ON probe_tasks(server_id, status);
+CREATE INDEX IF NOT EXISTS idx_logs_created ON sync_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+`);
+
+// ---------- migrations (老库平滑升级) ----------
+function ensureColumn(table, col, decl) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
+  if (!cols.includes(col)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`);
+  }
+}
+ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");
+ensureColumn('servers', 'last_seen', 'TEXT');
+ensureColumn('servers', 'agent_status', 'TEXT');
+ensureColumn('servers', 'agent_info', "TEXT DEFAULT ''");
+ensureColumn('servers', 'agent_version', "TEXT DEFAULT ''");
+ensureColumn('servers', 'management_mode', "TEXT DEFAULT 'probe'");
+ensureColumn('servers', 'last_config', "TEXT DEFAULT ''");
+ensureColumn('servers', 'last_config_at', 'TEXT');
+
+// 索引必须在补列之后创建，否则老库会因缺列而启动失败
+db.exec('CREATE INDEX IF NOT EXISTS idx_probe_key ON servers(probe_key)');
+db.exec('CREATE INDEX IF NOT EXISTS idx_servers_mode ON servers(management_mode)');
+
+// probe_installs 结构升级：老库是 (probe_key) 形态，新库是 (token_hash/expires_at) 形态。
+// 该表只存一次性安装 Token，属于可丢弃的临时数据，直接重建。
+(function migrateProbeInstalls() {
+  const cols = db.prepare('PRAGMA table_info(probe_installs)').all().map(c => c.name);
+  const needRebuild = cols.includes('probe_key') || !cols.includes('token_hash') || !cols.includes('expires_at');
+  if (!needRebuild) return;
+  db.exec('DROP TABLE IF EXISTS probe_installs');
+  db.exec(`CREATE TABLE IF NOT EXISTS probe_installs (
+    id          TEXT PRIMARY KEY,
+    server_id   TEXT NOT NULL,
+    token_hash  TEXT NOT NULL DEFAULT '',
+    panel_url   TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT,
+    used_at     TEXT
+  )`);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_probe_installs_server ON probe_installs(server_id)');
+})();
+// 已经录入过 SSH 凭据的老服务器保持 SSH 模式，其余走探针模式
+try {
+  db.exec("UPDATE servers SET management_mode = 'ssh' WHERE (password_enc IS NOT NULL AND password_enc <> '') AND (probe_key IS NULL OR probe_key = '')");
+} catch { /* 忽略 */ }
+
+// ---------- secrets ----------
+const KEY_FILE = path.join(DATA_DIR, '.master.key');
+function masterKey() {
+  if (!fs.existsSync(KEY_FILE)) {
+    fs.writeFileSync(KEY_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
+  }
+  return Buffer.from(fs.readFileSync(KEY_FILE, 'utf8').trim(), 'hex');
+}
+function encryptSecret(plain) {
+  if (!plain) return '';
+  const key = masterKey();
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([c.update(String(plain), 'utf8'), c.final()]);
+  return [iv.toString('base64'), c.getAuthTag().toString('base64'), enc.toString('base64')].join('.');
+}
+function decryptSecret(stored) {
+  if (!stored) return '';
+  try {
+    const [iv, tag, data] = stored.split('.');
+    const d = crypto.createDecipheriv('aes-256-gcm', masterKey(), Buffer.from(iv, 'base64'));
+    d.setAuthTag(Buffer.from(tag, 'base64'));
+    return Buffer.concat([d.update(Buffer.from(data, 'base64')), d.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+// ---------- password hashing (scrypt) ----------
+const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64 };
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(String(plain), salt, SCRYPT.keylen, { N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p });
+  return ['scrypt', SCRYPT.N, SCRYPT.r, SCRYPT.p, salt.toString('base64'), key.toString('base64')].join('$');
+}
+function verifyPassword(plain, stored) {
+  try {
+    const [alg, N, r, p, saltB64, keyB64] = String(stored).split('$');
+    if (alg !== 'scrypt') return false;
+    const salt = Buffer.from(saltB64, 'base64');
+    const expected = Buffer.from(keyB64, 'base64');
+    const actual = crypto.scryptSync(String(plain), salt, expected.length, { N: Number(N), r: Number(r), p: Number(p) });
+    return crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+// ---------- users ----------
+function createUser(username, password, role = 'admin') {
+  const id = crypto.randomUUID();
+  db.prepare(`INSERT INTO users (id,username,password_hash,role,enabled,created_at,updated_at)
+              VALUES (?,?,?,?,1,?,?)`)
+    .run(id, username, hashPassword(password), role, now(), now());
+  return getUser(id);
+}
+function getUser(id) {
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+}
+function getUserByName(username) {
+  return db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+}
+function listUsers() {
+  return db.prepare('SELECT * FROM users ORDER BY created_at').all()
+    .map(u => ({ id: u.id, username: u.username, role: u.role, enabled: !!u.enabled,
+      created_at: u.created_at, updated_at: u.updated_at, last_login_at: u.last_login_at }));
+}
+function setUserPassword(id, password) {
+  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(hashPassword(password), now(), id);
+}
+function deleteUser(id) {
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+}
+function countAdmins() {
+  return db.prepare("SELECT COUNT(*) c FROM users WHERE role = 'admin' AND enabled = 1").get().c;
+}
+
+// ---------- sessions ----------
+function createSession(userId, ip = '', ua = '', ttlHours = 12) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expires = new Date(Date.now() + ttlHours * 3600 * 1000).toISOString();
+  db.prepare('INSERT INTO sessions (token,user_id,created_at,expires_at,ip,user_agent) VALUES (?,?,?,?,?,?)')
+    .run(token, userId, now(), expires, ip, String(ua || '').slice(0, 300));
+  db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now(), userId);
+  return { token, expires };
+}
+function getSessionUser(token) {
+  if (!token) return null;
+  const s = db.prepare('SELECT * FROM sessions WHERE token = ?').get(token);
+  if (!s) return null;
+  if (new Date(s.expires_at).getTime() < Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  const u = getUser(s.user_id);
+  if (!u || !u.enabled) return null;
+  return u;
+}
+function deleteSession(token) {
+  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+}
+function purgeSessions() {
+  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now());
+}
+
+// ---------- helpers ----------
+const uid = () => crypto.randomUUID();
+const now = () => new Date().toISOString();
+const parseJson = (s, fb) => { try { return JSON.parse(s || ''); } catch { return fb; } };
+
+function rowToGroup(r) {
+  return { ...r, vars: parseJson(r.vars, {}), sync_interval: r.sync_interval | 0, auto_sync: !!r.auto_sync };
+}
+function rowToServer(r) {
+  // probe_key 是探针凭据，任何情况下都不外泄
+  const { password_enc, probe_key, last_config, ...rest } = r;
+  return {
+    ...rest,
+    management_mode: r.management_mode === 'ssh' ? 'ssh' : 'probe',
+    vars: parseJson(r.vars, {}),
+    enabled: !!r.enabled,
+    has_password: !!password_enc,
+    probe_installed: !!probe_key,
+    agent_info: parseJson(r.agent_info, {}),
+    // last_config 全文默认不外泄，仅暴露元信息；正文请用 /remote-config 取
+    has_last_config: !!String(last_config || '').trim(),
+    last_config_at: r.last_config_at || null,
+    last_seen: r.last_seen || null,
+  };
+}
+function publicUser(u) {
+  return { id: u.id, username: u.username, role: u.role };
+}
+
+module.exports = {
+  db, uid, now, rowToGroup, rowToServer, encryptSecret, decryptSecret, parseJson, DATA_DIR,
+  hashPassword, verifyPassword, createUser, getUser, getUserByName, listUsers,
+  setUserPassword, deleteUser, countAdmins, createSession, getSessionUser, deleteSession,
+  purgeSessions, publicUser,
+};

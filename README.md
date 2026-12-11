@@ -1,0 +1,130 @@
+# haproxy-panel
+
+多服务器 **HAProxy 配置分组管理与同步面板**（探针 / Agent 模式）。
+
+- 中心面板：分组管理多台服务器的 HAProxy 配置，支持预览、diff、同步、校验、reload、批量同步与审计日志
+- 探针 Agent：部署在被管服务器上，**主动连接**中心面板，中心面板无需直连被管机
+- 添加服务器并安装 Agent 后，**Agent 注册即自动读取该服务器现有的 HAProxy 配置**并入库
+- 零 npm 依赖：仅使用 Node.js 内置 `node:http` / `node:sqlite`
+- 独立 SQLite 数据库，不依赖也不修改 MySQL / MariaDB
+
+---
+
+## 快速开始
+
+```bash
+# 需要 Node.js >= 22.5.0（内置 node:sqlite）
+node src/server.js
+```
+
+默认监听 `0.0.0.0:8787`，数据落在 `data/haproxy-panel.db`。
+
+首次启动会创建管理员账号，初始密码写在日志中，请立即修改：
+
+```
+ADMIN_USER=admin
+ADMIN_PASSWORD=<随机生成的强密码>
+```
+
+常用环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORT` | `8787` | 监听端口 |
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `PUBLIC_PANEL_URL` | `http://<host>:<port>` | 对外地址，生成 Agent 安装命令时使用 |
+| `DATA_DIR` | `./data` | SQLite 数据目录 |
+| `SESSION_HOURS` | `12` | 登录会话有效期（小时） |
+
+---
+
+## 目录结构
+
+```
+src/
+  server.js    HTTP 服务与路由
+  db.js        SQLite 结构与数据访问
+  probe.js     探针注册 / 轮询 / 任务分发 / 安装 Token
+  sync.js      diff、校验、备份、回滚、reload、同步日志
+  inspect.js   只读巡检（SSH 模式）
+  ssh.js       SSH 连接封装
+  template.js  分组模板
+  log.js       审计日志
+  seed.js      初始管理员
+public/        前端页面（原生 JS，无框架）
+agent/         探针 Agent（独立发布，见 agent/README.md）
+tests/         冒烟测试 + 端到端测试
+```
+
+---
+
+## 两种管理模式
+
+| 模式 | 说明 |
+| --- | --- |
+| **探针模式（probe）** | 推荐。被管机装 Agent，Agent 主动连面板，添加后自动读取现成配置 |
+| **SSH 模式（ssh）** | 面板用 SSH 直连被管机读取/下发配置，需要账号密码 |
+
+---
+
+## API 摘要
+
+免登录：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/auth/login` | 登录（Cookie `hap_session`） |
+| POST | `/api/probe/register` | Agent 注册（一次性安装 Token） |
+| POST | `/api/probe/poll` | Agent 领取任务 |
+| POST | `/api/probe/task/:id/complete` | Agent 回传任务结果 |
+
+管理员（Cookie 或 `Authorization: Bearer <token>` / `?token=`）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/servers` | 服务器列表 |
+| POST | `/api/servers` | 新增服务器（探针模式会返回安装 Token） |
+| POST | `/api/servers/:id/install-token` | 生成新的安装 Token / 安装命令 |
+| GET | `/api/servers/:id/probe-key` | 取该服务器的 probe_key |
+| GET | `/api/servers/:id/remote-config` | 读取远端当前配置 |
+| GET | `/api/servers/:id/preview` | 预览待下发配置 |
+| GET | `/api/servers/:id/diff` | 与远端配置做 diff |
+| POST | `/api/servers/:id/sync` | 同步到单台服务器 |
+| POST | `/api/groups/:id/sync` | 同步整个分组 |
+| POST | `/api/sync-all` | 全量同步 |
+| POST | `/api/servers/inspect` | 只读巡检（SSH 模式） |
+
+---
+
+## 安全约定
+
+- 面板使用账号密码登录，会话 Cookie 为 `HttpOnly` + `SameSite=Strict`
+- Agent 安装 Token 一次性、30 分钟过期，面板侧只存 SHA-256 摘要
+- `probe_key` / Token / 密码永不出现在日志与前端明文中
+- Agent 只在收到面板任务时写配置，每次写入先备份，`haproxy -c` 校验失败自动回滚
+- **不修改** MySQL / MariaDB、`/etc/my.cnf`、`/etc/mysql/conf.d`、`/www/server/data`
+- **不操作** 既有 Docker 容器 / 镜像 / 卷 / 网络、宝塔组件与已有服务
+
+---
+
+## 部署
+
+见仓库根目录 `outputs/deploy.sh`，或按 systemd unit + 独立数据目录的方式自行部署。
+面板与 Agent 均建议以独立目录 / 独立服务名运行，避免与既有服务冲突。
+
+---
+
+## 测试
+
+```bash
+npm test
+# 或
+node tests/test-smoke.js
+node tests/test-e2e.js
+```
+
+---
+
+## License
+
+MIT

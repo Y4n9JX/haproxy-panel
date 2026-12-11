@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# HAProxy 探针 Agent 一键安装脚本（幂等）
+#
+# 用法：
+#   curl -fsSL https://raw.githubusercontent.com/Y4n9JX/haproxy-panel/main/agent/install.sh \
+#     | bash -s -- --panel http://PANEL_HOST:8787 --token INSTALL_TOKEN
+#
+# 参数：
+#   --panel <url>     面板地址，如 http://82.152.167.195:8787   （必填）
+#   --token <token>   面板生成的一次性安装 Token                   （必填）
+#   --key <key>       直接使用已有 probe_key（与 --token 二选一）
+#   --state <dir>     Agent 状态目录，默认 /etc/haproxy-panel
+#   --config-path <p> 指定 haproxy 配置文件路径（默认自动探测）
+#   --service-name <n> reload 时的 haproxy 服务名，默认由 Agent 自动探测
+#   --force           覆盖已安装版本
+#
+# 说明：
+#   - 只安装探针本体与 systemd unit，不修改 haproxy 配置；
+#   - 不触碰 MySQL/MariaDB、/etc/my.cnf、Xboard Docker、宝塔组件；
+#   - 首次启动会自动读取本机现有 haproxy 配置并回传面板。
+set -euo pipefail
+
+PANEL_URL=""
+INSTALL_TOKEN=""
+PROBE_KEY=""
+STATE_DIR="/etc/haproxy-panel"
+INSTALL_DIR="/opt/haproxy-panel"
+SERVICE_NAME="haproxy-panel-agent"
+HAPROXY_SERVICE=""
+CONFIG_PATH=""
+FORCE=0
+AGENT_URL="https://raw.githubusercontent.com/Y4n9JX/haproxy-panel/main/agent/haproxy-agent.js"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --panel) PANEL_URL="${2:-}"; shift 2 ;;
+    --token) INSTALL_TOKEN="${2:-}"; shift 2 ;;
+    --key) PROBE_KEY="${2:-}"; shift 2 ;;
+    --state) STATE_DIR="${2:-}"; shift 2 ;;
+    --config-path) CONFIG_PATH="${2:-}"; shift 2 ;;
+    --service-name) HAPROXY_SERVICE="${2:-}"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    -h|--help)
+      grep -E '^#' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) echo "未知参数: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "$PANEL_URL" ]; then
+  echo "[install] 错误：缺少 --panel <面板地址>" >&2
+  exit 2
+fi
+if [ -z "$INSTALL_TOKEN" ] && [ -z "$PROBE_KEY" ]; then
+  echo "[install] 错误：缺少 --token <安装Token> 或 --key <probe_key>" >&2
+  exit 2
+fi
+
+log() { echo "[install] $*"; }
+
+# ---- 依赖检查 ----
+if ! command -v node >/dev/null 2>&1; then
+  echo "[install] 检测到未安装 Node.js，正在安装..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -y >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs ca-certificates >/dev/null 2>&1 || {
+      echo "[install] Node.js 安装失败，请手动安装 Node.js >= 18 后重试" >&2; exit 1; }
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y nodejs >/dev/null 2>&1 || { echo "[install] Node.js 安装失败" >&2; exit 1; }
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache nodejs >/dev/null 2>&1 || { echo "[install] Node.js 安装失败" >&2; exit 1; }
+  else
+    echo "[install] 无法自动安装 Node.js，请手动安装 Node.js >= 18" >&2
+    exit 1
+  fi
+fi
+
+NODE_VER="$(node -v 2>/dev/null || echo v0)"
+NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed 's/^v//' | cut -d. -f1)"
+if [ "$NODE_MAJOR" -lt 18 ] 2>/dev/null; then
+  echo "[install] Node.js 版本过低（$NODE_VER），需要 >= 18" >&2
+  exit 1
+fi
+log "Node.js: $NODE_VER"
+
+# ---- 下载 agent ----
+mkdir -p "$INSTALL_DIR" "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+if [ ! -f "$INSTALL_DIR/haproxy-agent.js" ] || [ "$FORCE" -eq 1 ]; then
+  log "下载 agent 到 $INSTALL_DIR/haproxy-agent.js"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$AGENT_URL" -o "$INSTALL_DIR/haproxy-agent.js"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$INSTALL_DIR/haproxy-agent.js" "$AGENT_URL"
+  else
+    echo "[install] 需要 curl 或 wget" >&2; exit 1
+  fi
+else
+  log "agent 已存在，跳过下载（--force 可覆盖）"
+fi
+chmod 755 "$INSTALL_DIR/haproxy-agent.js"
+
+if [ -n "$INSTALL_TOKEN" ]; then
+  CRED_ARG="--token $INSTALL_TOKEN"
+else
+  CRED_ARG="--key $PROBE_KEY"
+fi
+if [ -n "$CONFIG_PATH" ]; then
+  CRED_ARG="$CRED_ARG --config-path $CONFIG_PATH"
+fi
+if [ -n "$HAPROXY_SERVICE" ]; then
+  CRED_ARG="$CRED_ARG --service-name $HAPROXY_SERVICE"
+fi
+
+# ---- systemd unit ----
+if command -v systemctl >/dev/null 2>&1; then
+  log "写入 systemd unit: $SERVICE_NAME"
+  cat > "/etc/systemd/system/$SERVICE_NAME.service" <<UNIT
+[Unit]
+Description=HAProxy Panel Agent (probe mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env node $INSTALL_DIR/haproxy-agent.js --panel $PANEL_URL --state $STATE_DIR $CRED_ARG
+Restart=always
+RestartSec=5
+User=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+  systemctl restart "$SERVICE_NAME"
+  sleep 2
+  if systemctl is-active --quiet "$SERVICE_NAME"; then
+    log "服务已启动: $SERVICE_NAME"
+  else
+    echo "[install] 服务启动失败，请查看: journalctl -u $SERVICE_NAME -n 50 --no-pager" >&2
+    exit 1
+  fi
+  log "查看日志: journalctl -u $SERVICE_NAME -f"
+else
+  log "未检测到 systemd，请手动运行："
+  echo "  nohup node $INSTALL_DIR/haproxy-agent.js --panel $PANEL_URL --state $STATE_DIR $CRED_ARG >/var/log/haproxy-panel-agent.log 2>&1 &"
+fi
+
+log "安装完成。"
