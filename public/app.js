@@ -181,7 +181,7 @@ function viewGroups() {
     <button class="btn primary" onclick="editGroup()">新建分组</button>
   </div>
   ${state.groups.length ? `<table>
-    <thead><tr><th>名称</th><th>描述</th><th>服务器</th><th>模板</th><th>操作</th></tr></thead>
+    <thead><tr><th>名称</th><th>描述</th><th>服务器</th><th>配置模板</th><th>操作</th></tr></thead>
     <tbody>${state.groups.map(g => `<tr>
       <td><b>${esc(g.name)}</b></td>
       <td style="color:var(--fg2)">${esc(g.description || '—')}</td>
@@ -190,7 +190,7 @@ function viewGroups() {
       <td class="row">
         <button class="btn sm" onclick="openGroup('${g.id}')">打开</button>
         <button class="btn sm" onclick="editGroup('${g.id}')">编辑</button>
-        <button class="btn sm" onclick="groupInstallCmd('${g.id}')">批量装机</button>
+        <button class="btn sm" onclick="groupInstallCmd('${g.id}')">组探针装机</button>
         <button class="btn sm" onclick="syncGroup('${g.id}')">同步</button>
         <button class="btn sm danger" onclick="delGroup('${g.id}')">删除</button>
       </td></tr>`).join('')}</tbody></table>`
@@ -494,6 +494,21 @@ function vizAddRule(m) {
 }
 
 /* ============ actions ============ */
+/** 复制组探针安装命令到剪贴板 */
+window.copyGroupProbeCmd = async function (groupId) {
+  const g = state.groups.find(x => x.id === groupId);
+  if (!g) return;
+  try {
+    const r = await apiPost('/api/groups/' + groupId + '/install-token', {});
+    const panelUrl = r.panel_url || location.origin;
+    const cmd = `curl -fsSL ${AGENT_RAW_URL} | bash -s -- --panel ${panelUrl} --group-token ${r.token}`;
+    const ta = document.getElementById('g-probe-cmd');
+    if (ta) ta.value = cmd;
+    try { await navigator.clipboard.writeText(cmd); toast('已复制到剪贴板', 'ok'); }
+    catch (e) { toast('已生成命令，请手动复制', 'ok'); }
+  } catch (e) { toast(e.message || '生成失败', 'err'); }
+};
+
 window.openGroup = function (id) {
   const g = state.groups.find(x => x.id === id);
   if (!g) return;
@@ -504,8 +519,18 @@ window.openGroup = function (id) {
       <div class="field"><label>服务器数</label><div>${ss.length}</div></div>
     </div>
     <div class="field"><label>组变量 (JSON)</label><pre class="config">${esc(JSON.stringify(g.vars, null, 2))}</pre></div>
-    <div class="field"><label>模板</label><pre class="config">${esc(g.template || '')}</pre></div>
-  `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="editGroup('${g.id}')">编辑模板</button>`);
+    <div class="field"><label>配置模板</label><pre class="config">${esc(g.template || '')}</pre></div>
+    <div class="field">
+      <label>组探针安装命令（一条命令，组内多台服务器通用）</label>
+      <textarea class="mono" id="g-probe-cmd" rows="3" readonly>点击下方按钮生成…</textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="btn sm" onclick="groupInstallCmd('${g.id}')">生成组探针装机命令</button>
+        <button class="btn sm" onclick="copyGroupProbeCmd('${g.id}')">复制</button>
+      </div>
+      <div class="hint">在组内<b>任意多台服务器</b>上执行同一条命令，Agent 会自动注册建档（以 hostname 命名），
+      并自动读取本机现有 haproxy.cfg 回传面板。无需再逐台「添加服务器」。</div>
+    </div>
+  `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="editGroup('${g.id}')">编辑配置模板</button>`);
 };
 
 window.editGroup = function (id) {
