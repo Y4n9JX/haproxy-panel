@@ -269,21 +269,37 @@ async function reloadHaproxy(serviceName, customCmd) {
 
 /** 机器指纹：/etc/machine-id，用于面板侧识别「同一台机器重装」 */
 function detectMachineId() {
-  for (const f of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
-    try {
-      const v = fs.readFileSync(f, 'utf8').trim();
-      if (v) return v;
-    } catch { /* ignore */ }
-  }
+  // 优先使用 agent 自己持久化的唯一 ID。
+  // 原因：很多 VPS 是从同一个镜像克隆出来的，/etc/machine-id 完全相同，
+  // 直接用会导致多台机器在面板上被合并成同一条记录。
   try {
-    const v = execFileSync('sh', ['-c', "cat /sys/class/dmi/id/product_uuid 2>/dev/null || hostname -I 2>/dev/null | awk '{print \$1}'"], { encoding: 'utf8' }).trim();
-    if (v) return v;
+    const own = fs.readFileSync(path.join(STATE_DIR, 'machine-id'), 'utf8').trim();
+    if (own) return own;
   } catch { /* ignore */ }
-  return '';
+  // 首次运行：生成并持久化
+  let seed = '';
+  try {
+    seed = execFileSync('sh', ['-c', "cat /sys/class/dmi/id/product_uuid 2>/dev/null; hostname 2>/dev/null; cat /etc/machine-id 2>/dev/null; cat /proc/sys/kernel/random/boot_id 2>/dev/null"], { encoding: 'utf8', timeout: 5000 }).trim();
+  } catch { /* ignore */ }
+  seed += '|' + crypto.randomBytes(16).toString('hex');
+  const own = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 32);
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(path.join(STATE_DIR, 'machine-id'), own + '\n', { mode: 0o600 });
+  } catch { /* ignore */ }
+  return own;
 }
 
 /** 本机外网 IPv4：优先网卡地址，回退到 DNS 查询 */
 function detectHostIp() {
+  // 优先取「访问面板时所用的出口 IP」——这才是面板能连回来的地址。
+  // 机器常有多网卡，os.networkInterfaces() 的第一个 IP 往往是内网地址。
+  try {
+    const v = execFileSync('sh', ['-c',
+      "curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 5 https://ifconfig.me/ip 2>/dev/null || ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \\K[0-9.]+' | head -1"
+    ], { encoding: 'utf8', timeout: 8000 }).trim();
+    if (v && /^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return v;
+  } catch { /* ignore */ }
   const nets = os.networkInterfaces() || {};
   const priv = new Set(['127.0.0.1', '::1']);
   const cands = [];
@@ -296,7 +312,7 @@ function detectHostIp() {
   }
   if (cands.length) return cands[0];
   try {
-    const v = execFileSync('sh', ['-c', "hostname -I 2>/dev/null | awk '{print \$1}'"], { encoding: 'utf8', timeout: 5000 }).trim();
+    const v = execFileSync('sh', ['-c', "hostname -I 2>/dev/null | awk '{print \\$1}'"], { encoding: 'utf8', timeout: 5000 }).trim();
     if (v) return v;
   } catch { /* ignore */ }
   return '';
