@@ -116,9 +116,13 @@ async function waitReady() {
     ok(reg.json && reg.json.config_stored === true, '配置已入库', reg.json);
     const probeKey = reg.json.probe_key;
 
-    // 9. 安装 Token 只能消费一次
+    // 9. 安装 Token 重放（同服务器）必须幂等成功 —— 否则首次响应丢包后重跑必然 401
     const reReg = await api('POST', '/api/probe/register', { install_token: installToken, hostname: 'smoke-host' });
-    ok(reReg.status === 401, '安装 Token 二次使用被拒', reReg);
+    ok(reReg.status === 200 && reReg.json.probe_key === probeKey,
+      '安装 Token 同服务器重放幂等', reReg);
+    // 9b. 另一个（不存在/过期）的 token 仍必须被拒
+    const badReg2 = await api('POST', '/api/probe/register', { install_token: 'deadbeef' + '0'.repeat(40), hostname: 'x' });
+    ok(badReg2.status === 401, '无效安装 Token 被拒', badReg2);
 
     // 10. 服务器列表显示 agent 状态
     const list = await api('GET', '/api/servers', undefined, auth);

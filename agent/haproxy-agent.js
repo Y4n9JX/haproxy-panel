@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.0.0';
+const AGENT_VERSION = '1.1.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -263,11 +263,12 @@ async function reloadHaproxy(serviceName, customCmd) {
 }
 
 // ---------- 注册 ----------
-async function register() {
+async function register(opts) {
+  const opts2 = opts || {};
   const cfgPath = detectConfigPath();
   const svc = detectServiceName();
   const content = readConfig(cfgPath);
-  const useToken = !probeKey && !!args.token;
+  const useToken = opts2.useInstallToken ? !!args.token : (!probeKey && !!args.token);
   const payload = {
     install_token: useToken ? args.token : undefined,
     probe_key: useToken ? undefined : probeKey,
@@ -288,8 +289,29 @@ async function register() {
   state.panel = PANEL;
   state.registered_at = new Date().toISOString();
   saveState(state);
+  // 把 systemd unit 里的一次性 token 换成长期有效的 probe_key
+  try { rewriteUnitWithKey(probeKey); } catch (e) { err('更新 systemd unit 失败（不影响运行）:', e.message); }
   log('注册成功。已读取现有配置：' + cfgPath + '（' + (content.ok ? content.content.length : 0) + ' 字节）');
   return r;
+}
+
+/**
+ * 注册成功后重写 systemd unit：用 --key 取代一次性 --token。
+ * 避免 token 过期后 unit 一直带着失效 token 起不来。
+ */
+function rewriteUnitWithKey(key) {
+  if (!key || !args.token) return;
+  const unitPath = '/etc/systemd/system/haproxy-panel-agent.service';
+  if (!fs.existsSync(unitPath)) return;
+  let text = fs.readFileSync(unitPath, 'utf8');
+  if (text.indexOf('--token') === -1) return;
+  const next = text.replace(/--token\s+\S+/, '--key ' + key);
+  if (next === text) return;
+  fs.writeFileSync(unitPath, next, 'utf8');
+  try {
+    execFileSync('systemctl', ['daemon-reload'], { stdio: 'ignore' });
+  } catch { /* ignore */ }
+  log('已更新 systemd unit，改用长期 probe_key 凭据。');
 }
 
 // ---------- 任务执行 ----------
@@ -414,12 +436,23 @@ async function main() {
     await register();
   } catch (e) {
     err('注册失败:', e.message);
-    if (!probeKey && !args.token) process.exit(1);
+    // 401 = 凭据无效/过期，属于不可自愈的致命错误，必须退出，
+    // 否则 systemd Restart=always 会变成无限重启风暴。
+    if (e.status === 401 || e.status === 403) {
+      err('安装 Token 无效或已过期。请到面板「服务器」页对该服务器重新点击「安装命令」，复制最新的一次性 Token 再执行一次。');
+      err('注意：每台服务器必须使用属于它自己的那条安装命令，Token 不能跨服务器复用。');
+      process.exit(3);
+    }
+    if (e.status && e.status >= 500) {
+      err('面板暂时不可用，稍后重试。');
+      process.exit(4);   // 可重试：由 systemd Restart=on-failure 限次重启
+    }
+    if (!probeKey && !args.token) process.exit(2);
     if (probeKey) {
       err('使用已有 probe_key 继续轮询');
     } else {
       err('无法取得有效凭据，退出');
-      process.exit(1);
+      process.exit(2);
     }
   }
 
@@ -461,6 +494,16 @@ async function main() {
       }
     } catch (e) {
       err('轮询失败:', e.message);
+      if (e.status === 401 || e.status === 403) {
+        err('探针凭据已失效，尝试重新注册…');
+        try { await register({ useInstallToken: true }); }
+        catch (e2) {
+          if (e2.status === 401 || e2.status === 403) {
+            err('重新注册失败（凭据无效），退出。');
+            process.exit(3);
+          }
+        }
+      }
     }
     tick++;
     await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));

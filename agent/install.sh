@@ -18,6 +18,10 @@
 #   - 只安装探针本体与 systemd unit，不修改 haproxy 配置；
 #   - 不触碰 MySQL/MariaDB、/etc/my.cnf、Xboard Docker、宝塔组件；
 #   - 首次启动会自动读取本机现有 haproxy 配置并回传面板。
+#
+# 重要：
+#   - 安装 Token 是一次性的，且与「面板上的那台服务器」绑定，不能跨服务器复用；
+#   - 装完后请在面板「服务器」页确认状态为「在线」。
 set -euo pipefail
 
 PANEL_URL=""
@@ -120,12 +124,14 @@ if command -v systemctl >/dev/null 2>&1; then
 Description=HAProxy Panel Agent (probe mode)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/env node $INSTALL_DIR/haproxy-agent.js --panel $PANEL_URL --state $STATE_DIR $CRED_ARG
-Restart=always
-RestartSec=5
+Restart=on-failure
+RestartSec=15
 User=root
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -137,12 +143,19 @@ WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
   systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+  systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
   systemctl restart "$SERVICE_NAME"
-  sleep 2
-  if systemctl is-active --quiet "$SERVICE_NAME"; then
+  # agent 注册需要一两秒，轮询等待而不是固定 sleep 2
+  ACTIVE=0
+  for i in $(seq 1 15); do
+    if systemctl is-active --quiet "$SERVICE_NAME"; then ACTIVE=1; break; fi
+    sleep 1
+  done
+  if [ "$ACTIVE" -eq 1 ]; then
     log "服务已启动: $SERVICE_NAME"
   else
-    echo "[install] 服务启动失败，请查看: journalctl -u $SERVICE_NAME -n 50 --no-pager" >&2
+    echo "[install] 服务启动失败。常见原因：安装 Token 已被使用或已过期（每台服务器必须使用面板上属于它自己的那条安装命令）。" >&2
+    echo "[install] 请查看日志: journalctl -u $SERVICE_NAME -n 50 --no-pager" >&2
     exit 1
   fi
   log "查看日志: journalctl -u $SERVICE_NAME -f"

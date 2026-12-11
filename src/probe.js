@@ -13,7 +13,7 @@ const { db, uid, now, parseJson } = require('./db');
 const { logSync } = require('./log');
 
 const TASK_TIMEOUT_MS = Number(process.env.PROBE_TASK_TIMEOUT_MS || 5 * 60 * 1000);
-const INSTALL_TOKEN_TTL_MINUTES = 30;
+const INSTALL_TOKEN_TTL_MINUTES = 120;
 const INSTALL_TOKEN_BYTES = 24;
 
 /** 生成/获取某台服务器的探针凭据 */
@@ -45,7 +45,7 @@ function register({ install_token, probe_key, hostname, platform, agent_version,
   if (install_token) {
     consumed = consumeInstallToken(install_token);
     if (!consumed) {
-      const err = new Error('安装 Token 无效、已过期或已被使用');
+      const err = new Error('安装 Token 无效或已过期（Token 与服务器绑定，不能跨服务器复用）');
       err.status = 401;
       throw err;
     }
@@ -53,7 +53,7 @@ function register({ install_token, probe_key, hostname, platform, agent_version,
   } else {
     server = findByProbeKey(probe_key);
     if (!server) {
-      const err = new Error('探针凭据无效');
+      const err = new Error('探针凭据无效（probe_key 不匹配）');
       err.status = 401;
       throw err;
     }
@@ -125,18 +125,16 @@ function consumeInstallToken(token) {
   if (!t) return null;
   const row = db.prepare('SELECT * FROM probe_installs WHERE token_hash = ?').get(hashToken(t));
   if (!row) return null;
-  if (row.used_at) return null;                       // 已被使用
   if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return null; // 已过期
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(row.server_id);
   if (!server) return null;
-  db.prepare('UPDATE probe_installs SET used_at = ? WHERE id = ? AND used_at IS NULL')
-    .run(now(), row.id);
-  // 并发下可能已被另一个请求消费
-  const after = db.prepare('SELECT used_at FROM probe_installs WHERE id = ?').get(row.id);
-  if (!after || !after.used_at || after.used_at !== row.used_at) {
-    if (row.used_at) return null;
+  // Token 与 server_id 绑定，重复注册同一台机器是幂等操作，允许重放
+  // （否则首次响应丢包/agent 崩溃后，重跑同一 token 会必然 401）
+  if (!row.used_at) {
+    db.prepare('UPDATE probe_installs SET used_at = ? WHERE id = ? AND used_at IS NULL')
+      .run(now(), row.id);
   }
-  return { server, install: row };
+  return { server, install: db.prepare('SELECT * FROM probe_installs WHERE id = ?').get(row.id) };
 }
 
 /** Token 哈希（sha256） */
