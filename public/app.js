@@ -190,6 +190,7 @@ function viewGroups() {
       <td class="row">
         <button class="btn sm" onclick="openGroup('${g.id}')">打开</button>
         <button class="btn sm" onclick="editGroup('${g.id}')">编辑</button>
+        <button class="btn sm" onclick="groupInstallCmd('${g.id}')">批量装机</button>
         <button class="btn sm" onclick="syncGroup('${g.id}')">同步</button>
         <button class="btn sm danger" onclick="delGroup('${g.id}')">删除</button>
       </td></tr>`).join('')}</tbody></table>`
@@ -967,6 +968,36 @@ function showInstallModal(server, isNew) {
     </div>
   `, `<button class="btn" data-close>关闭</button>`);
 }
+
+
+/**
+ * 分组级批量装机：生成一条命令，在该分组的任意多台服务器上执行即可自动建档。
+ */
+window.groupInstallCmd = async function (groupId) {
+  const g = state.groups.find(x => x.id === groupId);
+  if (!g) return;
+  try {
+    const r = await apiPost('/api/groups/' + groupId + '/install-token', {});
+    const panelUrl = r.panel_url || location.origin;
+    const cmd = `curl -fsSL ${AGENT_RAW_URL} | bash -s -- --panel ${panelUrl} --group-token ${r.token}`;
+    openModal('批量装机：' + g.name, `
+      <div class="hint" style="margin-bottom:12px">
+        在<b>该分组下任意多台服务器</b>上执行<b>同一条命令</b>即可。Agent 会自动向面板注册，
+        并以机器自身的 <span class="mono">hostname</span> 命名建档，无需再逐台「添加服务器」。
+        每台机器会自动读取本机现有 <span class="mono">haproxy.cfg</span> 并回传面板。
+      </div>
+      <div class="field"><label>面板地址</label><input class="mono" readonly value="${esc(panelUrl)}"></div>
+      <div class="field"><label>批量安装命令（一条命令，多台机器通用）</label>
+        <textarea class="mono" rows="5" readonly>${esc(cmd)}</textarea>
+        <div class="hint">组安装 Token 有效期 ${r.ttl_minutes || 10080} 分钟（${r.max_uses ? '最多可用 ' + r.max_uses + ' 台' : '使用次数不限'}），
+        <b>同组多台机器可重复使用</b>。用完可在分组页重新生成。</div>
+      </div>
+      <div class="field"><label>手动启动方式（不走 systemd 时）</label>
+        <textarea class="mono" rows="3" readonly>node haproxy-agent.js --panel ${esc(panelUrl)} --group-token ${esc(r.token)}</textarea>
+      </div>
+    `, `<button class="btn" data-close>关闭</button>`);
+  } catch (e) { toast(e.message || '生成组安装命令失败', 'err'); }
+};
 
 window.showInstall = async function (id) {
   try {

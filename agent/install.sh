@@ -5,9 +5,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/Y4n9JX/haproxy-panel/main/agent/install.sh \
 #     | bash -s -- --panel http://PANEL_HOST:8787 --token INSTALL_TOKEN
 #
+#   # 批量装机（同一分组的任意多台机器执行同一条命令，自动建档）
+#   curl -fsSL https://raw.githubusercontent.com/Y4n9JX/haproxy-panel/main/agent/install.sh \
+#     | bash -s -- --panel http://PANEL_HOST:8787 --group-token GROUP_TOKEN
+#
 # 参数：
 #   --panel <url>     面板地址，如 http://82.152.167.195:8787   （必填）
-#   --token <token>   面板生成的一次性安装 Token                   （必填）
+#   --token <token>   面板生成的一次性安装 Token（绑定单台服务器）    （与 --group-token 二选一）
+#   --group-token <t> 面板分组页生成的组安装 Token（组内可多台复用） （与 --token 二选一）
 #   --key <key>       直接使用已有 probe_key（与 --token 二选一）
 #   --state <dir>     Agent 状态目录，默认 /etc/haproxy-panel
 #   --config-path <p> 指定 haproxy 配置文件路径（默认自动探测）
@@ -20,12 +25,14 @@
 #   - 首次启动会自动读取本机现有 haproxy 配置并回传面板。
 #
 # 重要：
-#   - 安装 Token 是一次性的，且与「面板上的那台服务器」绑定，不能跨服务器复用；
+#   - 一次性安装 Token 与「面板上的那台服务器」绑定，不能跨服务器复用；
+#   - 组安装 Token 可在同一分组的任意多台服务器上复用，每台机器会自动建档（以 hostname 命名）；
 #   - 装完后请在面板「服务器」页确认状态为「在线」。
 set -euo pipefail
 
 PANEL_URL=""
 INSTALL_TOKEN=""
+GROUP_TOKEN=""
 PROBE_KEY=""
 STATE_DIR="/etc/haproxy-panel"
 INSTALL_DIR="/opt/haproxy-panel"
@@ -39,6 +46,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --panel) PANEL_URL="${2:-}"; shift 2 ;;
     --token) INSTALL_TOKEN="${2:-}"; shift 2 ;;
+    --group-token) GROUP_TOKEN="${2:-}"; shift 2 ;;
     --key) PROBE_KEY="${2:-}"; shift 2 ;;
     --state) STATE_DIR="${2:-}"; shift 2 ;;
     --config-path) CONFIG_PATH="${2:-}"; shift 2 ;;
@@ -55,8 +63,12 @@ if [ -z "$PANEL_URL" ]; then
   echo "[install] 错误：缺少 --panel <面板地址>" >&2
   exit 2
 fi
-if [ -z "$INSTALL_TOKEN" ] && [ -z "$PROBE_KEY" ]; then
-  echo "[install] 错误：缺少 --token <安装Token> 或 --key <probe_key>" >&2
+if [ -z "$INSTALL_TOKEN" ] && [ -z "$GROUP_TOKEN" ] && [ -z "$PROBE_KEY" ]; then
+  echo "[install] 错误：缺少 --token <安装Token>、--group-token <组安装Token> 或 --key <probe_key>" >&2
+  exit 2
+fi
+if [ -n "$INSTALL_TOKEN" ] && [ -n "$GROUP_TOKEN" ]; then
+  echo "[install] 错误：--token 与 --group-token 只能二选一" >&2
   exit 2
 fi
 
@@ -104,7 +116,9 @@ else
 fi
 chmod 755 "$INSTALL_DIR/haproxy-agent.js"
 
-if [ -n "$INSTALL_TOKEN" ]; then
+if [ -n "$GROUP_TOKEN" ]; then
+  CRED_ARG="--group-token $GROUP_TOKEN"
+elif [ -n "$INSTALL_TOKEN" ]; then
   CRED_ARG="--token $INSTALL_TOKEN"
 else
   CRED_ARG="--key $PROBE_KEY"
@@ -154,7 +168,11 @@ UNIT
   if [ "$ACTIVE" -eq 1 ]; then
     log "服务已启动: $SERVICE_NAME"
   else
-    echo "[install] 服务启动失败。常见原因：安装 Token 已被使用或已过期（每台服务器必须使用面板上属于它自己的那条安装命令）。" >&2
+    if [ -n "$GROUP_TOKEN" ]; then
+      echo "[install] 服务启动失败。常见原因：组安装 Token 无效/已过期，请在面板「分组」页重新生成组安装命令。" >&2
+    else
+      echo "[install] 服务启动失败。常见原因：安装 Token 已被使用或已过期（每台服务器必须使用面板上属于它自己的那条安装命令）。" >&2
+    fi
     echo "[install] 请查看日志: journalctl -u $SERVICE_NAME -n 50 --no-pager" >&2
     exit 1
   fi

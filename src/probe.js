@@ -15,6 +15,9 @@ const { logSync } = require('./log');
 const TASK_TIMEOUT_MS = Number(process.env.PROBE_TASK_TIMEOUT_MS || 5 * 60 * 1000);
 const INSTALL_TOKEN_TTL_MINUTES = 120;
 const INSTALL_TOKEN_BYTES = 24;
+// 组级安装令牌：一条命令可在同一分组的任意多台机器上复用
+const GROUP_TOKEN_TTL_MINUTES = Number(process.env.GROUP_TOKEN_TTL_MINUTES || 7 * 24 * 60);
+const GROUP_TOKEN_BYTES = 24;
 
 /** 生成/获取某台服务器的探针凭据 */
 function ensureProbeKey(serverId) {
@@ -38,11 +41,20 @@ function findByProbeKey(key) {
  *  - install_token : 面板生成的「一次性安装 Token」，仅能消费一次，且绑定到指定 server_id
  *  - probe_key     : 面板签发的正式探针凭据
  */
-function register({ install_token, probe_key, hostname, platform, agent_version, haproxy_version, config_path, service_name, config_content }) {
+function register({ install_token, group_token, probe_key, hostname, platform, agent_version, haproxy_version, config_path, service_name, config_content, machine_id, host_ip }) {
   let server = null;
   let consumed = null;
 
-  if (install_token) {
+  if (group_token) {
+    // 组级令牌：在同组内可被多台机器复用，Agent 自动建档
+    consumed = consumeGroupToken(group_token, { hostname, machine_id, host_ip });
+    if (!consumed) {
+      const err = new Error('组安装 Token 无效或已过期（请到面板分组页重新生成）');
+      err.status = 401;
+      throw err;
+    }
+    server = consumed.server;
+  } else if (install_token) {
     consumed = consumeInstallToken(install_token);
     if (!consumed) {
       const err = new Error('安装 Token 无效或已过期（Token 与服务器绑定，不能跨服务器复用）');
@@ -61,6 +73,8 @@ function register({ install_token, probe_key, hostname, platform, agent_version,
 
   const info = {
     hostname: hostname || '',
+    machine_id: machine_id || '',
+    host_ip: host_ip || '',
     platform: platform || '',
     haproxy_version: haproxy_version || '',
     config_path: config_path || server.config_path,
@@ -69,6 +83,11 @@ function register({ install_token, probe_key, hostname, platform, agent_version,
   db.prepare(`UPDATE servers SET last_seen = ?, agent_status = ?, agent_info = ?, agent_version = ?,
               config_path = ?, service_name = ?, updated_at = ? WHERE id = ?`)
     .run(now(), 'online', JSON.stringify(info), agent_version || '', info.config_path, info.service_name, now(), server.id);
+  // 组级令牌建档的机器：记录 host / machine_id，便于再次装机时命中同一条记录
+  if (machine_id) db.prepare('UPDATE servers SET machine_id = ? WHERE id = ?').run(String(machine_id), server.id);
+  if (host_ip && consumed && consumed.viaGroup) {
+    db.prepare('UPDATE servers SET host = ? WHERE id = ? AND (host IS NULL OR host = ?)').run(String(host_ip), server.id, '');
+  }
 
   // 上报的现有 haproxy 配置全文入库 —— 这就是「添加服务器后自动读取现成配置」
   let configStored = false;
@@ -86,7 +105,7 @@ function register({ install_token, probe_key, hostname, platform, agent_version,
     config_content: content,
     config_stored: configStored,
     probe_key: fresh.probe_key,
-    registered_via: consumed ? 'install_token' : 'probe_key',
+    registered_via: consumed ? (consumed.viaGroup ? 'group_token' : 'install_token') : 'probe_key',
   };
 }
 
@@ -228,9 +247,129 @@ function pendingTask(serverId) {
     .get(serverId) || null;
 }
 
+
+/* ============================================================
+ * 组级安装令牌（批量装机）
+ * 一条命令可以在同一分组的任意多台服务器上执行，Agent 自动注册并以 hostname 建档。
+ * ============================================================ */
+
+/**
+ * 创建组级安装 Token。
+ * 明文只返回一次，库里只存哈希。
+ */
+function createGroupToken(groupId, panelUrl = '', ttlMinutes = GROUP_TOKEN_TTL_MINUTES, maxUses = 0, label = '') {
+  const g = db.prepare('SELECT id,name FROM groups WHERE id = ?').get(groupId);
+  if (!g) {
+    const err = new Error('分组不存在');
+    err.status = 404;
+    throw err;
+  }
+  const token = crypto.randomBytes(GROUP_TOKEN_BYTES).toString('hex');
+  const tokenHash = hashToken(token);
+  const expires = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
+  const id = uid();
+  db.prepare(`INSERT INTO group_installs (id,group_id,token_hash,panel_url,label,max_uses,used_count,created_at,expires_at,revoked_at)
+              VALUES (?,?,?,?,?,?,0,?,?,NULL)`)
+    .run(id, groupId, tokenHash, String(panelUrl || ''), String(label || ''), Number(maxUses) || 0, now(), expires);
+  return {
+    token,
+    group_id: groupId,
+    group_name: g.name,
+    panel_url: String(panelUrl || ''),
+    label: String(label || ''),
+    expires_at: expires,
+    ttl_minutes: ttlMinutes,
+    max_uses: Number(maxUses) || 0,
+  };
+}
+
+/** 列出某分组的组令牌（不含明文） */
+function listGroupTokens(groupId) {
+  return db.prepare('SELECT id,group_id,panel_url,label,max_uses,used_count,created_at,expires_at,revoked_at FROM group_installs WHERE group_id = ? ORDER BY created_at DESC')
+    .all(groupId);
+}
+
+/** 吊销组令牌 */
+function revokeGroupToken(groupId, tokenId) {
+  const row = db.prepare('SELECT * FROM group_installs WHERE id = ? AND group_id = ?').get(tokenId, groupId);
+  if (!row) {
+    const err = new Error('令牌不存在');
+    err.status = 404;
+    throw err;
+  }
+  db.prepare('UPDATE group_installs SET revoked_at = ? WHERE id = ?').run(now(), tokenId);
+  return { ok: true, id: tokenId };
+}
+
+/**
+ * 在分组内找一个不冲突的服务器名（同名加 -2 / -3 后缀）
+ */
+function uniqueServerName(groupId, base) {
+  const clean = String(base || '').trim() || 'server';
+  let name = clean;
+  let i = 2;
+  while (db.prepare('SELECT 1 FROM servers WHERE group_id = ? AND name = ?').get(groupId, name)) {
+    name = clean + '-' + i;
+    i++;
+  }
+  return name;
+}
+
+/**
+ * 消费组令牌：校验 + 自动建档 + 签发 probe_key。
+ *
+ * 幂等策略：
+ *   1. 优先按 machine_id（/etc/machine-id）匹配同组已有服务器 —— 重装不重复建档；
+ *   2. 其次按 hostname 匹配；
+ *   3. 都没有则新建一条，名字取 hostname（冲突自动加序号）。
+ */
+function consumeGroupToken(token, meta = {}) {
+  const t = String(token || '').trim();
+  if (!t) return null;
+  const row = db.prepare('SELECT * FROM group_installs WHERE token_hash = ?').get(hashToken(t));
+  if (!row) return null;
+  if (row.revoked_at) return null;
+  if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return null;
+  if (Number(row.max_uses) > 0 && Number(row.used_count) >= Number(row.max_uses)) return null;
+
+  const groupId = row.group_id;
+  const machineId = String(meta.machine_id || '').trim();
+  const hostname = String(meta.hostname || '').trim();
+  const hostIp = String(meta.host_ip || '').trim();
+
+  let server = null;
+  if (machineId) {
+    server = db.prepare("SELECT * FROM servers WHERE group_id = ? AND machine_id = ? AND machine_id <> ''").get(groupId, machineId);
+  }
+  if (!server && hostname) {
+    server = db.prepare('SELECT * FROM servers WHERE group_id = ? AND name = ?').get(groupId, hostname);
+    // hostname 撞名但不是同一台机器（machine_id 不同）时，不复用
+    if (server && machineId && server.machine_id && server.machine_id !== machineId) server = null;
+  }
+
+  if (!server) {
+    const id = uid();
+    const name = uniqueServerName(groupId, hostname || hostIp || ('node-' + id.slice(0, 8)));
+    db.prepare(`INSERT INTO servers (id,group_id,name,host,ssh_port,username,auth_type,key_path,password_enc,
+                config_path,service_name,reload_cmd,check_cmd,vars,extra_config,enabled,management_mode,
+                machine_id,auto_managed,created_at,updated_at)
+                VALUES (?,?,?,?,22,'', 'none','','',?,?,'','','{}','',1,'probe',?,1,?,?)`)
+      .run(id, groupId, name, hostIp || hostname || '', '/etc/haproxy/haproxy.cfg', 'haproxy', machineId, now(), now());
+    server = db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
+  }
+
+  // 保证有正式探针凭据
+  const probeKey = ensureProbeKey(server.id);
+  db.prepare('UPDATE group_installs SET used_count = used_count + 1 WHERE id = ?').run(row.id);
+
+  return { server, install: row, viaGroup: true, probe_key: probeKey };
+}
+
 module.exports = {
   ensureProbeKey, findByProbeKey, register, createTask, poll,
   completeTask, getTask, waitTask, pendingTask, logSync, TASK_TIMEOUT_MS,
   createInstallToken, consumeInstallToken, listInstallTokens, hashToken,
   INSTALL_TOKEN_TTL_MINUTES,
+  createGroupToken, listGroupTokens, revokeGroupToken, consumeGroupToken,
+  GROUP_TOKEN_TTL_MINUTES,
 };

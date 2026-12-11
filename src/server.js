@@ -145,6 +145,9 @@ route('POST', '/api/probe/register', async (req, res) => {
       config_path: b.config_path,
       service_name: b.service_name,
       config_content: b.config_content,
+      group_token: b.group_token,
+      machine_id: b.machine_id,
+      host_ip: b.host_ip,
     });
     json(res, 200, {
       ok: true,
@@ -153,6 +156,7 @@ route('POST', '/api/probe/register', async (req, res) => {
       probe_key: r.probe_key,
       registered_via: r.registered_via,
       config_stored: r.config_stored,
+      group_id: r.server.group_id,
     });
   } catch (e) {
     json(res, e.status || 400, { error: String(e.message) });
@@ -364,6 +368,45 @@ route('POST', '/api/rules/render', async (req, res) => {
 route('DELETE', '/api/groups/:id', (req, res, p) => {
   db.prepare('DELETE FROM groups WHERE id = ?').run(p.id);
   json(res, 200, { ok: true });
+});
+
+
+// ---- 分组级批量装机 ----
+/**
+ * 生成组级安装 Token（管理员）。
+ * 返回的同一条命令可以在该分组的任意多台服务器上执行，Agent 会自动注册并以 hostname 建档。
+ */
+route('POST', '/api/groups/:id/install-token', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const b = await readBody(req).catch(() => ({}));
+  const panelUrl = String(b.panel_url || process.env.PUBLIC_PANEL_URL || '').trim();
+  try {
+    const inst = probe.createGroupToken(p.id, panelUrl,
+      Math.min(Number(b.ttl_minutes) || probe.GROUP_TOKEN_TTL_MINUTES, 60 * 24 * 60),
+      Number(b.max_uses) || 0,
+      String(b.label || ''));
+    json(res, 200, inst);
+  } catch (e) {
+    json(res, e.status || 400, { error: String(e.message) });
+  }
+});
+
+/** 列出分组下的组令牌（管理员，不返回明文） */
+route('GET', '/api/groups/:id/install-tokens', (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const g = db.prepare('SELECT id,name FROM groups WHERE id = ?').get(p.id);
+  if (!g) return json(res, 404, { error: 'not found' });
+  json(res, 200, { group_id: g.id, group_name: g.name, tokens: probe.listGroupTokens(p.id) });
+});
+
+/** 吊销组令牌（管理员） */
+route('DELETE', '/api/groups/:id/install-tokens/:tid', (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  try {
+    json(res, 200, probe.revokeGroupToken(p.id, p.tid));
+  } catch (e) {
+    json(res, e.status || 400, { error: String(e.message) });
+  }
 });
 
 // ---- servers ----

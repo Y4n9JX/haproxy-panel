@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.1.0';
+const AGENT_VERSION = '1.2.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -38,12 +38,13 @@ const DEFAULT_CONFIG_PATHS = [
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const out = { panel: '', token: '', key: '', state: process.env.AGENT_STATE_DIR || DEFAULT_STATE_DIR, configPath: '', serviceName: '' };
+  const out = { panel: '', token: '', groupToken: '', key: '', state: process.env.AGENT_STATE_DIR || DEFAULT_STATE_DIR, configPath: '', serviceName: '' };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     const next = () => (i + 1 < argv.length ? argv[++i] : '');
     if (a === '--panel' || a === '-p') out.panel = next();
     else if (a === '--token' || a === '-t') out.token = next();
+    else if (a === '--group-token' || a === '-g') out.groupToken = next();
     else if (a === '--key' || a === '-k') out.key = next();
     else if (a === '--state') out.state = next();
     else if (a === '--config-path' || a === '-c') out.configPath = next();
@@ -57,7 +58,7 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv);
 if (args.help || args.version) {
   console.log('haproxy-agent ' + AGENT_VERSION);
-  console.log('usage: haproxy-agent --panel <url> [--token <install_token> | --key <probe_key>] [--state <dir>] [--config-path <path>] [--service-name <name>]');
+  console.log('usage: haproxy-agent --panel <url> [--token <install_token> | --group-token <group_token> | --key <probe_key>] [--state <dir>] [--config-path <path>] [--service-name <name>]');
   process.exit(0);
 }
 
@@ -99,9 +100,12 @@ function saveState(st) {
   }
 }
 const state = loadState();
-let probeKey = state.probe_key || args.key || '';
-if (!probeKey && !args.token) {
-  err('没有可用的 probe_key，请使用 --token <install_token> 或 --key <probe_key>');
+// 关键：命令行显式给出的令牌（一次性 Token / 组令牌）优先级高于 state 中残留的 probe_key。
+// 否则旧机器重装时会带着上一次的 probe_key 去注册，导致新令牌被忽略、配置上报到别的机器上。
+const explicitToken = String(args.groupToken || args.token || '').trim();
+let probeKey = explicitToken ? '' : (state.probe_key || args.key || '');
+if (!probeKey && !explicitToken) {
+  err('没有可用的 probe_key，请使用 --token <install_token>、--group-token <group_token> 或 --key <probe_key>');
   process.exit(2);
 }
 
@@ -183,9 +187,9 @@ function detectServiceName() {
   if (args.serviceName) return args.serviceName;
   if (state.service_name) return state.service_name;
   try {
-    const out = execFileSync('sh', ['-c', 'systemctl list-unit-files 2>/dev/null | awk "{print \$1}" | grep "^haproxy\\." | head -n 1'], { encoding: 'utf8' });
-    const line = (out || '').trim().split('\n')[0];
-    if (line) return line;
+    const out = execFileSync('sh', ['-c', 'systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk "{print \$1}" | grep -E "^haproxy(\\.service)?$" | head -n 1'], { encoding: 'utf8' });
+    const line = (out || '').trim().split('\n')[0].trim();
+    if (/^[A-Za-z0-9_.@-]+$/.test(line)) return line;
   } catch { /* ignore */ }
   return 'haproxy';
 }
@@ -262,17 +266,62 @@ async function reloadHaproxy(serviceName, customCmd) {
   return { ok: false, message: '未找到可用的 reload 方式（systemd / init.d / rc-service 均不可用）' };
 }
 
+
+/** 机器指纹：/etc/machine-id，用于面板侧识别「同一台机器重装」 */
+function detectMachineId() {
+  for (const f of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+    try {
+      const v = fs.readFileSync(f, 'utf8').trim();
+      if (v) return v;
+    } catch { /* ignore */ }
+  }
+  try {
+    const v = execFileSync('sh', ['-c', "cat /sys/class/dmi/id/product_uuid 2>/dev/null || hostname -I 2>/dev/null | awk '{print \$1}'"], { encoding: 'utf8' }).trim();
+    if (v) return v;
+  } catch { /* ignore */ }
+  return '';
+}
+
+/** 本机外网 IPv4：优先网卡地址，回退到 DNS 查询 */
+function detectHostIp() {
+  const nets = os.networkInterfaces() || {};
+  const priv = new Set(['127.0.0.1', '::1']);
+  const cands = [];
+  for (const name of Object.keys(nets)) {
+    for (const ni of nets[name] || []) {
+      if (ni.family !== 'IPv4' && ni.family !== 4) continue;
+      if (ni.internal || priv.has(ni.address)) continue;
+      cands.push(ni.address);
+    }
+  }
+  if (cands.length) return cands[0];
+  try {
+    const v = execFileSync('sh', ['-c', "hostname -I 2>/dev/null | awk '{print \$1}'"], { encoding: 'utf8', timeout: 5000 }).trim();
+    if (v) return v;
+  } catch { /* ignore */ }
+  return '';
+}
+
 // ---------- 注册 ----------
 async function register(opts) {
   const opts2 = opts || {};
   const cfgPath = detectConfigPath();
   const svc = detectServiceName();
   const content = readConfig(cfgPath);
-  const useToken = opts2.useInstallToken ? !!args.token : (!probeKey && !!args.token);
+  // 注册令牌优先级：
+  //   1) 命令行显式给的组令牌 / 一次性 Token —— 最高优先级
+  //   2) state 中已有的 probe_key
+  const groupTok = String(args.groupToken || '').trim();
+  const oneTok = String(args.token || '').trim();
+  const useGroup = !opts2.forceProbeKey && !!groupTok;
+  const useInstall = !useGroup && !opts2.forceProbeKey && (opts2.useInstallToken ? !!oneTok : (!probeKey && !!oneTok));
   const payload = {
-    install_token: useToken ? args.token : undefined,
-    probe_key: useToken ? undefined : probeKey,
+    group_token: useGroup ? groupTok : undefined,
+    install_token: useInstall ? oneTok : undefined,
+    probe_key: (useGroup || useInstall) ? undefined : probeKey,
     hostname: os.hostname(),
+    machine_id: detectMachineId(),
+    host_ip: detectHostIp(),
     platform: os.platform() + ' ' + os.release(),
     agent_version: AGENT_VERSION,
     haproxy_version: haproxyVersion(),
@@ -283,6 +332,8 @@ async function register(opts) {
   const r = await request('POST', '/api/probe/register', payload);
   probeKey = (r && r.probe_key) || probeKey;
   state.probe_key = probeKey;
+  state.machine_id = payload.machine_id || '';
+  state.host_ip = payload.host_ip || '';
   state.config_path = cfgPath;
   state.service_name = svc;
   if (args.configPath) state.config_path = args.configPath;
@@ -291,7 +342,7 @@ async function register(opts) {
   saveState(state);
   // 把 systemd unit 里的一次性 token 换成长期有效的 probe_key
   try { rewriteUnitWithKey(probeKey); } catch (e) { err('更新 systemd unit 失败（不影响运行）:', e.message); }
-  log('注册成功。已读取现有配置：' + cfgPath + '（' + (content.ok ? content.content.length : 0) + ' 字节）');
+  log('注册成功（凭据方式: ' + (payload.group_token ? '组令牌' : payload.install_token ? '一次性Token' : 'probe_key') + '）。已读取现有配置：' + cfgPath + '（' + (content.ok ? content.content.length : 0) + ' 字节）');
   return r;
 }
 
@@ -300,12 +351,15 @@ async function register(opts) {
  * 避免 token 过期后 unit 一直带着失效 token 起不来。
  */
 function rewriteUnitWithKey(key) {
-  if (!key || !args.token) return;
+  if (!key) return;
+  if (!args.token && !args.groupToken) return;
   const unitPath = '/etc/systemd/system/haproxy-panel-agent.service';
   if (!fs.existsSync(unitPath)) return;
   let text = fs.readFileSync(unitPath, 'utf8');
-  if (text.indexOf('--token') === -1) return;
-  const next = text.replace(/--token\s+\S+/, '--key ' + key);
+  if (text.indexOf('--token') === -1 && text.indexOf('--group-token') === -1) return;
+  const next = text
+    .replace(/--group-token\s+\S+/, '--key ' + key)
+    .replace(/--token\s+\S+/, '--key ' + key);
   if (next === text) return;
   fs.writeFileSync(unitPath, next, 'utf8');
   try {
@@ -439,8 +493,12 @@ async function main() {
     // 401 = 凭据无效/过期，属于不可自愈的致命错误，必须退出，
     // 否则 systemd Restart=always 会变成无限重启风暴。
     if (e.status === 401 || e.status === 403) {
-      err('安装 Token 无效或已过期。请到面板「服务器」页对该服务器重新点击「安装命令」，复制最新的一次性 Token 再执行一次。');
-      err('注意：每台服务器必须使用属于它自己的那条安装命令，Token 不能跨服务器复用。');
+      if (String(args.groupToken || '').trim()) {
+        err('组安装 Token 无效或已过期。请到面板「分组」页重新生成组安装命令后再执行。');
+      } else {
+        err('安装 Token 无效或已过期。请到面板「服务器」页对该服务器重新点击「安装命令」，复制最新的一次性 Token 再执行一次。');
+        err('注意：每台服务器必须使用属于它自己的那条安装命令，Token 不能跨服务器复用。');
+      }
       process.exit(3);
     }
     if (e.status && e.status >= 500) {
@@ -496,7 +554,7 @@ async function main() {
       err('轮询失败:', e.message);
       if (e.status === 401 || e.status === 403) {
         err('探针凭据已失效，尝试重新注册…');
-        try { await register({ useInstallToken: true }); }
+        try { await register({ useInstallToken: true, forceProbeKey: false }); }
         catch (e2) {
           if (e2.status === 401 || e2.status === 403) {
             err('重新注册失败（凭据无效），退出。');

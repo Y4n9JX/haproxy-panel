@@ -159,6 +159,52 @@ async function waitReady() {
     const logs = await api('GET', '/api/logs', undefined, auth);
     ok(logs.status === 200, '日志接口正常', logs);
 
+
+    // 17. 分组批量装机：一条组令牌，多台机器自动建档
+    const gt = await api('POST', '/api/groups/' + gid + '/install-token',
+      { panel_url: BASE, ttl_minutes: 60, max_uses: 0, label: '批量装机测试' }, auth);
+    ok(gt.status === 200 && gt.json && gt.json.token, '生成组批量安装 Token', gt);
+
+    const reg1 = await api('POST', '/api/probe/register', {
+      group_token: gt.json.token,
+      hostname: 'node-a',
+      machine_id: 'machine-aaa',
+      host_ip: '1.1.1.1',
+      config_content: 'global\n  daemon\n',
+    });
+    ok(reg1.status === 200 && reg1.json.ok === true, '组令牌注册成功', reg1);
+    ok(reg1.json && reg1.json.registered_via === 'group_token', '注册方式标记为 group_token', reg1.json);
+    ok(reg1.json && reg1.json.group_id === gid, '自动归入指定分组', reg1.json);
+
+    const reg2 = await api('POST', '/api/probe/register', {
+      group_token: gt.json.token,
+      hostname: 'node-b',
+      machine_id: 'machine-bbb',
+      host_ip: '2.2.2.2',
+      config_content: 'global\n  daemon\n',
+    });
+    ok(reg2.status === 200 && reg2.json.server_id !== reg1.json.server_id, '同组第二台机器独立建档', reg2);
+
+    // 重装幂等：同一 machine_id 不应重复建档
+    const reg1again = await api('POST', '/api/probe/register', {
+      group_token: gt.json.token,
+      hostname: 'node-a-renamed',
+      machine_id: 'machine-aaa',
+      host_ip: '1.1.1.1',
+    });
+    ok(reg1again.status === 200 && reg1again.json.server_id === reg1.json.server_id, '同 machine_id 重装不重复建档', reg1again);
+
+    const srvList = await api('GET', '/api/servers?group_id=' + gid, undefined, auth);
+    const inGroup = (srvList.json && srvList.json.servers ? srvList.json.servers : srvList.json || [])
+      .filter(s => s.group_id === gid);
+    ok(inGroup.length >= 2, '分组内已自动建档多台服务器', { count: inGroup.length });
+    ok(inGroup.some(s => s.name === 'node-a'), '服务器名取自 hostname', inGroup.map(s => s.name));
+    ok(inGroup.some(s => s.host === '1.1.1.1'), '自动记录主机 IP', inGroup.map(s => s.host));
+
+    const gtList = await api('GET', '/api/groups/' + gid + '/install-tokens', undefined, auth);
+    ok(gtList.status === 200 && gtList.json && Array.isArray(gtList.json.tokens), '组令牌列表可查', gtList.json);
+    ok(!(gtList.json.tokens || []).some(t => t.token), '列表不泄露明文令牌', gtList.json.tokens);
+
     console.log('\n== 失败数: ' + failures);
   } catch (e) {
     failures++;

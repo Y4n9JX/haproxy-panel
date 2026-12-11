@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS servers (
   agent_status  TEXT,
   agent_info    TEXT DEFAULT '',
   agent_version TEXT DEFAULT '',
+  management_mode TEXT DEFAULT 'probe',
+  machine_id   TEXT DEFAULT '',
+  auto_managed INTEGER DEFAULT 0,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   UNIQUE(group_id, name)
@@ -111,7 +114,21 @@ CREATE TABLE IF NOT EXISTS probe_installs (
   used_at     TEXT
 );
 
+CREATE TABLE IF NOT EXISTS group_installs (
+  id          TEXT PRIMARY KEY,
+  group_id    TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  token_hash  TEXT NOT NULL DEFAULT '',
+  panel_url   TEXT NOT NULL DEFAULT '',
+  label       TEXT NOT NULL DEFAULT '',
+  max_uses    INTEGER DEFAULT 0,
+  used_count  INTEGER DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  expires_at  TEXT,
+  revoked_at  TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_servers_group ON servers(group_id);
+CREATE INDEX IF NOT EXISTS idx_group_installs_group ON group_installs(group_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON probe_tasks(server_id, status);
 CREATE INDEX IF NOT EXISTS idx_logs_created ON sync_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
@@ -132,10 +149,13 @@ ensureColumn('servers', 'agent_version', "TEXT DEFAULT ''");
 ensureColumn('servers', 'management_mode', "TEXT DEFAULT 'probe'");
 ensureColumn('servers', 'last_config', "TEXT DEFAULT ''");
 ensureColumn('servers', 'last_config_at', 'TEXT');
+ensureColumn('servers', 'machine_id', "TEXT DEFAULT ''");
+ensureColumn('servers', 'auto_managed', 'INTEGER DEFAULT 0');
 
 // 索引必须在补列之后创建，否则老库会因缺列而启动失败
 db.exec('CREATE INDEX IF NOT EXISTS idx_probe_key ON servers(probe_key)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_servers_mode ON servers(management_mode)');
+db.exec('CREATE INDEX IF NOT EXISTS idx_servers_machine ON servers(machine_id)');
 
 // probe_installs 结构升级：老库是 (probe_key) 形态，新库是 (token_hash/expires_at) 形态。
 // 该表只存一次性安装 Token，属于可丢弃的临时数据，直接重建。
