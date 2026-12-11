@@ -49,6 +49,15 @@ function currentUser(req) {
   return null;
 }
 
+/** 取请求来源 IP（面板看到的客户端地址），兼容 IPv4-mapped IPv6 */
+function clientIp(req) {
+  let ip = (req.socket && req.socket.remoteAddress) || '';
+  ip = String(ip).trim();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip === '::1') ip = '127.0.0.1';
+  return ip;
+}
+
 function checkAuth(req, url) {
   if (API_TOKEN) {
     const h = req.headers['authorization'] || '';
@@ -148,6 +157,7 @@ route('POST', '/api/probe/register', async (req, res) => {
       group_token: b.group_token,
       machine_id: b.machine_id,
       host_ip: b.host_ip,
+      remote_ip: clientIp(req),
     });
     json(res, 200, {
       ok: true,

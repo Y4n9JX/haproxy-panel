@@ -41,13 +41,40 @@ function findByProbeKey(key) {
  *  - install_token : 面板生成的「一次性安装 Token」，仅能消费一次，且绑定到指定 server_id
  *  - probe_key     : 面板签发的正式探针凭据
  */
-function register({ install_token, group_token, probe_key, hostname, platform, agent_version, haproxy_version, config_path, service_name, config_content, machine_id, host_ip }) {
+function normalizeIp(ip) {
+  let v = String(ip || '').trim();
+  if (!v) return '';
+  if (v.startsWith('::ffff:')) v = v.slice(7);
+  if (v === '::1') v = '127.0.0.1';
+  v = v.replace(/^\[|\]$/g, '');
+  return v;
+}
+
+function isPrivateIp(ip) {
+  const v = String(ip || '').trim();
+  if (!v) return true;
+  if (v === '127.0.0.1' || v === '::1') return true;
+  if (/^10\./.test(v)) return true;
+  if (/^192\.168\./.test(v)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(v)) return true;
+  if (/^169\.254\./.test(v)) return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(v)) return true;
+  if (/^fe80:/i.test(v)) return true;
+  return false;
+}
+
+function register({ install_token, group_token, probe_key, hostname, platform, agent_version, haproxy_version, config_path, service_name, config_content, machine_id, host_ip, remote_ip }) {
   let server = null;
   let consumed = null;
 
+  // 真实来源 IP（面板看到的客户端公网地址）优先于 agent 自报 IP
+  const remote = normalizeIp(remote_ip);
+  const reported = normalizeIp(host_ip);
+  const effectiveHostIp = (remote && !isPrivateIp(remote)) ? remote : (reported && !isPrivateIp(reported) ? reported : (remote || reported));
+
   if (group_token) {
     // 组级令牌：在同组内可被多台机器复用，Agent 自动建档
-    consumed = consumeGroupToken(group_token, { hostname, machine_id, host_ip });
+    consumed = consumeGroupToken(group_token, { hostname, machine_id, host_ip: effectiveHostIp });
     if (!consumed) {
       const err = new Error('组安装 Token 无效或已过期（请到面板分组页重新生成）');
       err.status = 401;
@@ -74,7 +101,7 @@ function register({ install_token, group_token, probe_key, hostname, platform, a
   const info = {
     hostname: hostname || '',
     machine_id: machine_id || '',
-    host_ip: host_ip || '',
+    host_ip: effectiveHostIp,
     platform: platform || '',
     haproxy_version: haproxy_version || '',
     config_path: config_path || server.config_path,
@@ -85,8 +112,10 @@ function register({ install_token, group_token, probe_key, hostname, platform, a
     .run(now(), 'online', JSON.stringify(info), agent_version || '', info.config_path, info.service_name, now(), server.id);
   // 组级令牌建档的机器：记录 host / machine_id，便于再次装机时命中同一条记录
   if (machine_id) db.prepare('UPDATE servers SET machine_id = ? WHERE id = ?').run(String(machine_id), server.id);
-  if (host_ip && consumed && consumed.viaGroup) {
-    db.prepare('UPDATE servers SET host = ? WHERE id = ? AND (host IS NULL OR host = ?)').run(String(host_ip), server.id, '');
+  if (effectiveHostIp && consumed && consumed.viaGroup) {
+    // 探针自管机器：以 agent 上报的 IP 为准（重装/换 IP 后可自动纠正）
+    db.prepare('UPDATE servers SET host = ? WHERE id = ? AND (host IS NULL OR host = ? OR auto_managed = 1)')
+      .run(String(effectiveHostIp), server.id, '');
   }
 
   // 上报的现有 haproxy 配置全文入库 —— 这就是「添加服务器后自动读取现成配置」
