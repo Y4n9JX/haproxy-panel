@@ -102,7 +102,8 @@ log "Node.js: $NODE_VER"
 # ---- 下载 agent ----
 mkdir -p "$INSTALL_DIR" "$STATE_DIR"
 chmod 700 "$STATE_DIR"
-if [ ! -f "$INSTALL_DIR/haproxy-agent.js" ] || [ "$FORCE" -eq 1 ]; then
+# 始终拉取最新版本，避免旧 agent 不认识新增参数（如 --group-token）
+if [ "$FORCE" -eq 1 ] || [ ! -f "$INSTALL_DIR/haproxy-agent.js" ] || ! grep -q "group-token" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
   log "下载 agent 到 $INSTALL_DIR/haproxy-agent.js"
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL "$AGENT_URL" -o "$INSTALL_DIR/haproxy-agent.js"
@@ -112,7 +113,7 @@ if [ ! -f "$INSTALL_DIR/haproxy-agent.js" ] || [ "$FORCE" -eq 1 ]; then
     echo "[install] 需要 curl 或 wget" >&2; exit 1
   fi
 else
-  log "agent 已存在，跳过下载（--force 可覆盖）"
+  log "agent 已是最新，跳过下载（--force 可覆盖）"
 fi
 chmod 755 "$INSTALL_DIR/haproxy-agent.js"
 
