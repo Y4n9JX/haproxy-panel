@@ -41,6 +41,8 @@ HAPROXY_SERVICE=""
 CONFIG_PATH=""
 FORCE=0
 AGENT_URL="https://raw.githubusercontent.com/Y4n9JX/haproxy-panel/main/agent/haproxy-agent.js"
+# 加时间戳避免 CDN 缓存拿到旧版本 agent
+AGENT_URL="${AGENT_URL}?v=$(date +%s)"
 
 while [ $# -gt 0 ]; do
   case "$1" in
