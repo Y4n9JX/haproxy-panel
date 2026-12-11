@@ -40,9 +40,12 @@ SERVICE_NAME="haproxy-panel-agent"
 HAPROXY_SERVICE=""
 CONFIG_PATH=""
 FORCE=0
-AGENT_URL="https://raw.githubusercontent.com/Y4n9JX/haproxy-panel/main/agent/haproxy-agent.js"
-# 加时间戳避免 CDN 缓存拿到旧版本 agent
-AGENT_URL="${AGENT_URL}?v=$(date +%s)"
+AGENT_REPO="Y4n9JX/haproxy-panel"
+AGENT_PATH="agent/haproxy-agent.js"
+# raw.githubusercontent 对 main 分支有 CDN 缓存，可能返回旧版本。
+# 先通过 GitHub API 拿到 main 的最新 commit sha，再按 sha 下载（sha 路径不会被缓存）。
+AGENT_SHA=""
+AGENT_URL=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -107,12 +110,40 @@ chmod 700 "$STATE_DIR"
 # 始终拉取最新版本，避免旧 agent 不认识新增参数（如 --group-token）
 if [ "$FORCE" -eq 1 ] || [ ! -f "$INSTALL_DIR/haproxy-agent.js" ] || ! grep -q "group-token" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
   log "下载 agent 到 $INSTALL_DIR/haproxy-agent.js"
+  fetch_agent() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL "$url" -o "$INSTALL_DIR/haproxy-agent.js"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO "$INSTALL_DIR/haproxy-agent.js" "$url"
+    else
+      return 127
+    fi
+  }
+  # 1) 优先解析 main 分支最新 commit sha（走 api.github.com，无 CDN 缓存）
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$AGENT_URL" -o "$INSTALL_DIR/haproxy-agent.js"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$INSTALL_DIR/haproxy-agent.js" "$AGENT_URL"
-  else
-    echo "[install] 需要 curl 或 wget" >&2; exit 1
+    AGENT_SHA=$(curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/$AGENT_REPO/commits?path=$AGENT_PATH&per_page=1" 2>/dev/null \
+      | grep -m1 '"sha"' | sed 's/.*"sha": *"\\([0-9a-f]*\\)".*/\\1/')
+  fi
+  ok=0
+  if [ -n "$AGENT_SHA" ]; then
+    if fetch_agent "https://raw.githubusercontent.com/$AGENT_REPO/$AGENT_SHA/$AGENT_PATH"; then
+      ok=1
+      log "agent commit: $AGENT_SHA"
+    fi
+  fi
+  # 2) 兜底：按 main 分支下载（带时间戳破缓存）
+  if [ "$ok" -ne 1 ]; then
+    fetch_agent "https://raw.githubusercontent.com/$AGENT_REPO/main/$AGENT_PATH?v=$(date +%s)" || {
+      echo "[install] agent 下载失败" >&2; exit 1
+    }
+  fi
+  # 3) 最后兜底：jsDelivr CDN
+  if ! grep -q "AGENT_VERSION" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
+    fetch_agent "https://cdn.jsdelivr.net/gh/$AGENT_REPO@main/$AGENT_PATH" || {
+      echo "[install] agent 下载失败" >&2; exit 1
+    }
   fi
 else
   log "agent 已是最新，跳过下载（--force 可覆盖）"
