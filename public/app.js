@@ -297,8 +297,6 @@ function vizRowHtml(r, idx) {
 }
 
 /** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
-/** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
-/** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
 function vizDefaultHtml(d, idx) {
   const servers = Array.isArray(d.servers) ? d.servers : [];
   const rows = servers.map((sv, i) => `
@@ -533,10 +531,10 @@ window.editGroup = function (id) {
           <button type="button" class="btn sm" id="g-viz-defadd">＋ 新增默认回源</button>
           <span class="hint" id="g-viz-count"></span>
         </div>
-        <div class="viz-section-title">转发规则（域名 → 回源）</div>
-        <div id="g-viz-body"></div>
         <div class="viz-section-title">默认回源（default_backend · 未匹配到域名时的兜底）</div>
         <div id="g-viz-def"></div>
+        <div class="viz-section-title">转发规则（域名 → 回源）</div>
+        <div id="g-viz-body"></div>
         <div id="g-viz-warn"></div>
         <div class="hint">可视化模式下修改后保存，配置会以「外科手术式」方式改写：只重写 acl / use_backend / server 行，其余内容原样保留。</div>
       </div>

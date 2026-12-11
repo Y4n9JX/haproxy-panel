@@ -140,3 +140,10 @@ pre.config{background:var(--bg);border:1px solid var(--line);border-radius:6px;p
 }
 .viz-def-table td { padding: 4px 6px; }
 .viz-def-table input { width: 100%; }
+
+/* 默认回源区块：突出显示，滚动时一眼可见 */
+.viz-default{box-shadow:0 0 0 1px rgba(56,132,255,.25)}
+.viz-default-head{background:var(--bg3);border-radius:6px;padding:6px 8px}
+.viz-def-table th{position:sticky;top:0;background:var(--bg2)}
+#g-viz-def:empty{display:none}
+.viz-section-title{position:sticky;top:0;background:var(--bg2);z-index:2}

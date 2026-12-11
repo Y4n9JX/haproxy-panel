@@ -109,7 +109,16 @@ function serveStatic(req, res, pathname) {
     return;
   }
   const ext = path.extname(filePath);
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  const headers = {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    // 静态资源必须禁用缓存：否则浏览器会用启发式缓存旧版 app.js，
+    // 导致后端已更新但界面仍是旧版（表现为"新功能看不到"）。
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    'Pragma': 'no-cache',
+    'Expires': '0',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  res.writeHead(200, headers);
   fs.createReadStream(filePath).pipe(res);
 }
 
