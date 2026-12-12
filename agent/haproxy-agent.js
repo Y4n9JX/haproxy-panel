@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.5.0';
+const AGENT_VERSION = '1.6.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -281,7 +281,11 @@ function detectMachineId() {
   try {
     seed = execFileSync('sh', ['-c', "cat /sys/class/dmi/id/product_uuid 2>/dev/null; hostname 2>/dev/null; cat /etc/machine-id 2>/dev/null; cat /proc/sys/kernel/random/boot_id 2>/dev/null"], { encoding: 'utf8', timeout: 5000 }).trim();
   } catch { /* ignore */ }
-  seed += '|' + crypto.randomBytes(16).toString('hex');
+  // fingerprint seed also includes local IP + hostname: cloned machines share /etc/machine-id and product_uuid,
+// which would merge several physical hosts into a single panel record.
+try { seed += '|' + os.hostname(); } catch { /* ignore */ }
+try { seed += '|' + detectHostIp(); } catch { /* ignore */ }
+seed += '|' + crypto.randomBytes(16).toString('hex');
   const own = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 32);
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -643,6 +647,26 @@ async function handleTask(task) {
       syntax_output: chk.output,
       reload_message: reloadMsg,
       rolled_back: false,
+    };
+  }
+
+  if (kind === 'probe_status') {
+    // Read-only health probe: hostname / haproxy version / config path / syntax check / traffic stats.
+    const cfgPath = payload.config_path || detectConfigPath();
+    const chk = checkSyntax(cfgPath);
+    const stats = collectStats();
+    return {
+      hostname: os.hostname(),
+      platform: os.platform() + ' ' + os.release(),
+      haproxy_version: haproxyVersion(),
+      config_path: cfgPath,
+      service_name: detectServiceName(),
+      machine_id: detectMachineId(),
+      host_ip: detectHostIp(),
+      syntax_ok: chk.ok,
+      syntax_output: chk.output,
+      stats: stats.ok ? stats : { ok: false, error: stats.error },
+      ts: new Date().toISOString(),
     };
   }
 

@@ -1069,16 +1069,33 @@ window.delServer = async function (id) {
 };
 
 window.testServer = async function (id) {
+  const srv = state.servers.find(s => s.id === id) || {};
   toast('正在测试连接…');
   try {
     const r = await apiPost('/api/servers/' + id + '/test', {});
-    openModal('连接测试：' + (state.servers.find(s => s.id === id) || {}).name, `
+    const isProbe = r.mode === 'probe' || srv.management_mode === 'probe';
+    const st = r.stats || null;
+    const beRows = st && st.backends && st.backends.length ? st.backends.map(b => `
+        <tr><td class="mono">${esc(b.name)}</td>
+        <td>${esc((b.servers || []).map(x => x.name + ' [' + (x.status || '?') + ']').join(', ') || '—')}</td>
+        <td class="mono">${b.bin || 0} / ${b.bout || 0}</td></tr>`).join('') : '';
+    openModal('连接测试：' + (srv.name || ''), `
       <div class="grid2">
         <div class="field"><label>结果</label><div>${r.ok ? '<span class="tag ok">连通</span>' : '<span class="tag err">失败</span>'}</div></div>
         <div class="field"><label>耗时</label><div>${r.ms} ms</div></div>
         <div class="field"><label>主机名</label><div class="mono">${esc(r.hostname || '—')}</div></div>
         <div class="field"><label>HAProxy 版本</label><div class="mono">${esc(r.version || '—')}</div></div>
+        <div class="field"><label>通道</label><div>${isProbe ? '<span class="tag">探针</span>' : '<span class="tag">SSH</span>'}</div></div>
+        <div class="field"><label>配置语法</label><div>${r.syntax_ok === undefined ? '—' : (r.syntax_ok ? '<span class="tag ok">通过</span>' : '<span class="tag err">失败</span>')}</div></div>
       </div>
+      ${st ? `<div class="field"><label>流量与后端健康</label>
+        <div class="grid2">
+          <div>入口 443：<span class="mono">${st.in_bytes || 0}</span> in / <span class="mono">${st.out_bytes || 0}</span> out</div>
+          <div>转发后端：<span class="mono">${st.backend_in_bytes || 0}</span> in / <span class="mono">${st.backend_out_bytes || 0}</span> out</div>
+          <div>会话：<span class="mono">${st.sessions || 0}</span>（当前 <span class="mono">${st.current_sessions || 0}</span>）</div>
+          <div>后端：UP <span class="mono">${st.srv_up || 0}</span> / DOWN <span class="mono">${st.srv_down || 0}</span> / 共 <span class="mono">${st.srv_total || 0}</span></div>
+        </div></div>` : ''}
+      ${beRows ? `<div class="field"><label>后端明细</label><table><thead><tr><th>后端</th><th>服务器状态</th><th>in / out</th></tr></thead><tbody>${beRows}</tbody></table></div>` : ''}
       <pre class="config">${esc(r.output || '')}</pre>`,
       `<button class="btn" data-close>关闭</button>`);
   } catch (e) { toast(e.message, 'err'); }

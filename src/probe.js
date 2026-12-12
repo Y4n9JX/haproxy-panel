@@ -401,12 +401,42 @@ function consumeGroupToken(token, meta = {}) {
 
   let server = null;
   if (machineId) {
-    server = db.prepare("SELECT * FROM servers WHERE group_id = ? AND machine_id = ? AND machine_id <> ''").get(groupId, machineId);
+    // 按 machine_id 去重，但必须同时校验 host：
+    // 克隆机（/etc/machine-id 与 product_uuid 相同）会算出同一个 machine_id，
+    // 只按 machine_id 匹配会把两台不同物理机合并成同一条记录（跨机器串档）。
+    const byMachine = db.prepare("SELECT * FROM servers WHERE machine_id = ? AND machine_id <> ''").all(machineId);
+    if (hostIp) {
+      server = byMachine.find(x => x.host && x.host === hostIp) || null;
+      if (!server) {
+        // 同 machine_id 但 host 不同 —— 视为另一台机器，另建档
+        const conflict = byMachine.find(x => x.host && x.host !== hostIp) || null;
+        if (conflict) {
+          const g = db.prepare('SELECT name FROM groups WHERE id = ?').get(groupId);
+          void g;
+          console.warn('[probe] machine_id 冲突：host ' + hostIp + ' 与已有记录 ' + conflict.host + ' 相同 machine_id，按新机器建档');
+        }
+      }
+    } else {
+      server = byMachine[0] || null;
+    }
   }
   if (!server && hostname) {
     server = db.prepare('SELECT * FROM servers WHERE group_id = ? AND name = ?').get(groupId, hostname);
     // hostname 撞名但不是同一台机器（machine_id 不同）时，不复用
     if (server && machineId && server.machine_id && server.machine_id !== machineId) server = null;
+    // hostname 撞名且 machine_id 相同，但 host 不同 —— 同样是克隆机，另建档
+    if (server && hostIp && server.host && server.host !== hostIp) server = null;
+  }
+  if (server && server.group_id !== groupId) {
+    // 该机器已存在于其它分组：迁移到本次令牌所属分组，并保证组内名称唯一
+    const g = db.prepare('SELECT name FROM groups WHERE id = ?').get(groupId);
+    const gname = g ? g.name : groupId;
+    let newName = server.name;
+    const dup = db.prepare('SELECT id FROM servers WHERE group_id = ? AND name = ? AND id <> ?').get(groupId, newName, server.id);
+    if (dup) newName = uniqueServerName(groupId, newName);
+    db.prepare('UPDATE servers SET group_id = ?, name = ?, updated_at = ? WHERE id = ?').run(groupId, newName, now(), server.id);
+    server = db.prepare('SELECT * FROM servers WHERE id = ?').get(server.id);
+    void gname;
   }
 
   if (!server) {

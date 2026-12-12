@@ -98,6 +98,93 @@ async function probeReadConfig(server, timeoutMs) {
 }
 
 /**
+ * 降级：用 agent 最近一次心跳上报的 agent_info + stats 拼出状态。
+ * 用于旧版 agent（不认识 probe_status 任务）时的只读展示。
+ */
+function probeFallbackStatus(server, ms) {
+  const row = db.prepare('SELECT agent_info, agent_status, agent_version, stats_json, stats_at, last_seen FROM servers WHERE id = ?').get(server.id);
+  if (!row) return null;
+  const info = parseJson(row.agent_info, {}) || {};
+  const st = parseJson(row.stats_json, null);
+  const online = row.agent_status === 'online';
+  const lines = [];
+  lines.push('模式: 探针（agent 主动回传）');
+  lines.push('主机名: ' + (info.hostname || ''));
+  lines.push('平台: ' + (info.platform || ''));
+  lines.push('HAProxy 版本: ' + (info.haproxy_version || ''));
+  lines.push('配置路径: ' + (info.config_path || server.config_path));
+  lines.push('服务名: ' + (info.service_name || server.service_name));
+  lines.push('Agent 版本: ' + (row.agent_version || '未知'));
+  lines.push('最近心跳: ' + (row.last_seen || '—'));
+  lines.push('统计采集时间: ' + (row.stats_at || '—'));
+  if (st && st.ok) {
+    lines.push('后端健康: UP ' + (st.srv_up || 0) + ' / DOWN ' + (st.srv_down || 0) + ' / 共 ' + (st.srv_total || 0));
+    lines.push('入口流量: ' + (st.in_bytes || 0) + ' in / ' + (st.out_bytes || 0) + ' out');
+    lines.push('转发到后端: ' + (st.backend_in_bytes || 0) + ' in / ' + (st.backend_out_bytes || 0) + ' out');
+  }
+  if (!online) {
+    return { ok: false, ms, mode: 'probe', version: info.haproxy_version || '', hostname: info.hostname || '', stats: st || null, output: lines.join('\n') + '\n\n[提示] 该机器的 agent 版本较旧，不支持实时探测。请重新执行安装命令以升级 agent。' };
+  }
+  return { ok: true, ms, mode: 'probe', version: info.haproxy_version || '', hostname: info.hostname || '', stats: st || null, output: lines.join('\n') + '\n\n[提示] 数据来自最近一次心跳（非实时）。重新执行安装命令可升级 agent 获得实时探测。' };
+}
+
+/**
+ * 探针通道的连接测试：下发 probe_status 任务，让 agent 回传主机名/版本/后端健康。
+ * 返回结构与 SSH 分支的 sshTest 保持一致，前端无需分叉处理。
+ */
+async function probeTestServer(server, timeoutMs) {
+  const t0 = Date.now();
+  const timeout = Number(timeoutMs || process.env.PROBE_TEST_TIMEOUT_MS || 15000);
+  let task;
+  try {
+    task = probe.createTask(server.id, 'probe_status', { config_path: server.config_path });
+  } catch (e) {
+    return { ok: false, ms: Date.now() - t0, version: '', hostname: '', output: '无法下发探针任务: ' + String(e.message || e), mode: 'probe' };
+  }
+  const done = await probe.waitTask(task.id, timeout);
+  const ms = Date.now() - t0;
+  if (!done) {
+    return { ok: false, ms, version: '', hostname: '', output: '探针无响应（离线或未安装最新 agent）', mode: 'probe' };
+  }
+  if (done.status !== 'ok') {
+    const err = done.error || '探针任务未成功完成';
+    // Old agents (<=1.5.0) do not know the probe_status task yet: fall back to the last heartbeat data.
+    if (/unknown task type|未知任务类型/i.test(err)) {
+      const fb = probeFallbackStatus(server, ms);
+      if (fb) return fb;
+    }
+    return { ok: false, ms, version: '', hostname: '', output: err, mode: 'probe' };
+  }
+  const r = done.result || {};
+  const st = r.stats || {};
+  const lines = [];
+  lines.push('模式: 探针（agent 主动回传）');
+  lines.push('主机名: ' + (r.hostname || ''));
+  lines.push('平台: ' + (r.platform || ''));
+  lines.push('HAProxy 版本: ' + (r.haproxy_version || ''));
+  lines.push('配置路径: ' + (r.config_path || ''));
+  lines.push('服务名: ' + (r.service_name || ''));
+  lines.push('配置语法: ' + (r.syntax_ok ? '通过' : '失败'));
+  if (r.syntax_output) lines.push('语法输出: ' + String(r.syntax_output).trim());
+  if (st && st.ok) {
+    lines.push('后端健康: UP ' + (st.srv_up || 0) + ' / DOWN ' + (st.srv_down || 0) + ' / 共 ' + (st.srv_total || 0));
+    lines.push('入口流量: ' + (st.in_bytes || 0) + ' in / ' + (st.out_bytes || 0) + ' out');
+    lines.push('转发到后端: ' + (st.backend_in_bytes || 0) + ' in / ' + (st.backend_out_bytes || 0) + ' out');
+    lines.push('会话数: ' + (st.sessions || 0) + '（当前 ' + (st.current_sessions || 0) + '）');
+  } else if (st && st.error) {
+    lines.push('统计不可用: ' + st.error);
+  }
+  return {
+    ok: true, ms, mode: 'probe',
+    version: r.haproxy_version || '',
+    hostname: r.hostname || '',
+    syntax_ok: r.syntax_ok !== false,
+    stats: st && st.ok ? st : null,
+    output: lines.join('\n'),
+  };
+}
+
+/**
  * 探针通道的差异检查：拉取当前配置 + 语法校验。
  */
 async function probeCheckRemote(serverId) {
@@ -339,5 +426,5 @@ async function syncAll(opts = {}) {
 module.exports = {
   renderConfig, buildContext, mergeVars, previewConfig,
   checkRemote, syncServer, syncGroup, syncAll, diffSummary, normalize, logSync,
-  modeOf, probeCheckRemote, probeSyncServer, probeReadConfig,
+  modeOf, probeCheckRemote, probeSyncServer, probeReadConfig, probeTestServer,
 };

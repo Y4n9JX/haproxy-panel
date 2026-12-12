@@ -676,6 +676,16 @@ route('POST', '/api/servers/:id/install-token', async (req, res, p) => {
 route('POST', '/api/servers/:id/test', async (req, res, p) => {
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });
+  // Probe mode goes through the agent task channel; SSH mode logs in directly.
+  const mode = sync.modeOf(s);
+  if (mode === 'probe') {
+    try {
+      json(res, 200, await sync.probeTestServer(s, Number(process.env.PROBE_TEST_TIMEOUT_MS || 15000)));
+    } catch (e) {
+      json(res, 200, { ok: false, ms: 0, version: '', hostname: '', output: String(e.message || e), mode: 'probe' });
+    }
+    return;
+  }
   json(res, 200, await ssh.sshTest(s));
 });
 
