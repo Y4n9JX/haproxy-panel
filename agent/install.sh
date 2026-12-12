@@ -140,7 +140,7 @@ elif ! grep -q "group-token" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
   NEED_DOWNLOAD=1
 elif [ -n "$REMOTE_VER" ] && [ -n "$LOCAL_VER" ]; then
   LOWEST=$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | head -n1)
-  if [ "$LOWEST" != "$LOCAL_VER" ]; then
+  if [ "$LOWEST" != "$REMOTE_VER" ]; then
     NEED_DOWNLOAD=1
   fi
 fi
