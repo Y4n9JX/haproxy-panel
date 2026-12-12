@@ -108,8 +108,44 @@ log "Node.js: $NODE_VER"
 mkdir -p "$INSTALL_DIR" "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 # 始终拉取最新版本，避免旧 agent 不认识新增参数（如 --group-token）
-if [ "$FORCE" -eq 1 ] || [ ! -f "$INSTALL_DIR/haproxy-agent.js" ] || ! grep -q "group-token" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
-  log "下载 agent 到 $INSTALL_DIR/haproxy-agent.js"
+REMOTE_VER=""
+fetch_remote_ver() {
+  local u="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 15 "$u" 2>/dev/null | grep -m1 -o "AGENT_VERSION = '[^']*'" | sed "s/AGENT_VERSION = '//;s/'//"
+  else
+    wget -qO- --timeout=15 "$u" 2>/dev/null | grep -m1 -o "AGENT_VERSION = '[^']*'" | sed "s/AGENT_VERSION = '//;s/'//"
+  fi
+}
+LOCAL_VER=""
+if [ -f "$INSTALL_DIR/haproxy-agent.js" ]; then
+  LOCAL_VER=$(grep -m1 -o "AGENT_VERSION = '[^']*'" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null | sed "s/AGENT_VERSION = '//;s/'//")
+fi
+AGENT_SHA_PRE=""
+if command -v curl >/dev/null 2>&1; then
+  AGENT_SHA_PRE=$(curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$AGENT_REPO/commits?path=$AGENT_PATH&per_page=1" 2>/dev/null \
+    | grep -m1 '"sha"' | sed 's/.*"sha": *"\([0-9a-f]*\)".*/\1/')
+fi
+if [ -n "$AGENT_SHA_PRE" ]; then
+  REMOTE_VER=$(fetch_remote_ver "https://raw.githubusercontent.com/$AGENT_REPO/$AGENT_SHA_PRE/$AGENT_PATH")
+fi
+if [ -z "$REMOTE_VER" ]; then
+  REMOTE_VER=$(fetch_remote_ver "https://raw.githubusercontent.com/$AGENT_REPO/main/$AGENT_PATH")
+fi
+NEED_DOWNLOAD=0
+if [ "$FORCE" -eq 1 ] || [ ! -f "$INSTALL_DIR/haproxy-agent.js" ]; then
+  NEED_DOWNLOAD=1
+elif ! grep -q "group-token" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
+  NEED_DOWNLOAD=1
+elif [ -n "$REMOTE_VER" ] && [ -n "$LOCAL_VER" ]; then
+  LOWEST=$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | head -n1)
+  if [ "$LOWEST" != "$LOCAL_VER" ]; then
+    NEED_DOWNLOAD=1
+  fi
+fi
+if [ "$NEED_DOWNLOAD" -eq 1 ]; then
+  log "下载 agent 到 $INSTALL_DIR/haproxy-agent.js (本地 ${LOCAL_VER:-无} -> 远端 ${REMOTE_VER:-未知})"
   fetch_agent() {
     local url="$1"
     if command -v curl >/dev/null 2>&1; then
@@ -146,7 +182,7 @@ if [ "$FORCE" -eq 1 ] || [ ! -f "$INSTALL_DIR/haproxy-agent.js" ] || ! grep -q "
     }
   fi
 else
-  log "agent 已是最新，跳过下载（--force 可覆盖）"
+  log "agent 已是最新版本 ($LOCAL_VER)，跳过下载"
 fi
 chmod 755 "$INSTALL_DIR/haproxy-agent.js"
 
