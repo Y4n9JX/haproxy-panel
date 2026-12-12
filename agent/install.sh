@@ -109,13 +109,38 @@ mkdir -p "$INSTALL_DIR" "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 # 始终拉取最新版本，避免旧 agent 不认识新增参数（如 --group-token）
 REMOTE_VER=""
+# 注意：不要用 "curl | grep -m1"。grep 提前退出会让 curl 收到 SIGPIPE，
+# 在 set -o pipefail 下整条管道返回非零，脚本被 set -e 静默中断。
+# 统一改为先落临时文件再解析。
 fetch_remote_ver() {
-  local u="$1"
+  local u="$1" tmp v=""
+  tmp="$(mktemp)"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --max-time 15 "$u" 2>/dev/null | grep -m1 -o "AGENT_VERSION = '[^']*'" | sed "s/AGENT_VERSION = '//;s/'//"
+    curl -fsSL --max-time 15 -o "$tmp" "$u" >/dev/null 2>&1 || true
   else
-    wget -qO- --timeout=15 "$u" 2>/dev/null | grep -m1 -o "AGENT_VERSION = '[^']*'" | sed "s/AGENT_VERSION = '//;s/'//"
+    wget -qO "$tmp" --timeout=15 "$u" >/dev/null 2>&1 || true
   fi
+  if [ -s "$tmp" ]; then
+    v="$(grep -m1 AGENT_VERSION "$tmp" 2>/dev/null | sed "s/.*AGENT_VERSION[^0-9]*\([0-9][0-9.]*\).*/\1/" || true)"
+  fi
+  rm -f "$tmp"
+  printf "%s" "$v"
+}
+fetch_agent_sha() {
+  local tmp sha=""
+  tmp="$(mktemp)"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" -o "$tmp" \
+      "https://api.github.com/repos/$AGENT_REPO/commits?path=$AGENT_PATH&per_page=1" >/dev/null 2>&1 || true
+  else
+    wget -qO "$tmp" --timeout=15 \
+      "https://api.github.com/repos/$AGENT_REPO/commits?path=$AGENT_PATH&per_page=1" >/dev/null 2>&1 || true
+  fi
+  if [ -s "$tmp" ]; then
+    sha="$(grep -m1 '"sha"' "$tmp" 2>/dev/null | sed "s/.*\"sha\": *\"\([0-9a-f]*\)\".*/\1/" || true)"
+  fi
+  rm -f "$tmp"
+  printf "%s" "$sha"
 }
 LOCAL_VER=""
 if [ -f "$INSTALL_DIR/haproxy-agent.js" ]; then
@@ -123,9 +148,7 @@ if [ -f "$INSTALL_DIR/haproxy-agent.js" ]; then
 fi
 AGENT_SHA_PRE=""
 if command -v curl >/dev/null 2>&1; then
-  AGENT_SHA_PRE=$(curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/$AGENT_REPO/commits?path=$AGENT_PATH&per_page=1" 2>/dev/null \
-    | grep -m1 '"sha"' | sed 's/.*"sha": *"\([0-9a-f]*\)".*/\1/')
+  AGENT_SHA_PRE="$(fetch_agent_sha)"
 fi
 if [ -n "$AGENT_SHA_PRE" ]; then
   REMOTE_VER=$(fetch_remote_ver "https://raw.githubusercontent.com/$AGENT_REPO/$AGENT_SHA_PRE/$AGENT_PATH")
@@ -158,9 +181,7 @@ if [ "$NEED_DOWNLOAD" -eq 1 ]; then
   }
   # 1) 优先解析 main 分支最新 commit sha（走 api.github.com，无 CDN 缓存）
   if command -v curl >/dev/null 2>&1; then
-    AGENT_SHA=$(curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" \
-      "https://api.github.com/repos/$AGENT_REPO/commits?path=$AGENT_PATH&per_page=1" 2>/dev/null \
-      | grep -m1 '"sha"' | sed 's/.*"sha": *"\\([0-9a-f]*\\)".*/\\1/')
+    AGENT_SHA="$(fetch_agent_sha)"
   fi
   ok=0
   if [ -n "$AGENT_SHA" ]; then
