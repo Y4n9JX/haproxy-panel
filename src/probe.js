@@ -238,6 +238,39 @@ function poll(serverId) {
   }));
 }
 
+function saveStats(serverId, stats) {
+  if (!stats || typeof stats !== 'object') return null;
+  const srv = db.prepare('SELECT id, group_id FROM servers WHERE id = ?').get(serverId);
+  if (!srv) return null;
+  const ts = now();
+  db.prepare('UPDATE servers SET stats_json = ?, stats_at = ? WHERE id = ?').run(JSON.stringify(stats), ts, serverId);
+  const inb = num(stats.in_bytes);
+  const outb = num(stats.out_bytes);
+  const beIn = num(stats.backend_in_bytes);
+  const beOut = num(stats.backend_out_bytes);
+  const sessions = num(stats.sessions);
+  const cur = num(stats.current_sessions);
+  const up = num(stats.srv_up);
+  const down = num(stats.srv_down);
+  const total = num(stats.srv_total);
+  db.prepare('INSERT INTO server_stats (server_id, group_id, ts, in_bytes, out_bytes, be_in_bytes, be_out_bytes, sessions, current_sess, srv_up, srv_down, srv_total) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(serverId, srv.group_id, ts, inb, outb, beIn, beOut, sessions, cur, up, down, total);
+  db.prepare('DELETE FROM server_stats WHERE server_id = ? AND id NOT IN (SELECT id FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000)').run(serverId, serverId);
+  return { ts, in_bytes: inb, out_bytes: outb, backend_in_bytes: beIn, backend_out_bytes: beOut };
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function getStats(serverId, limit) {
+  const s = db.prepare('SELECT stats_json, stats_at FROM servers WHERE id = ?').get(serverId);
+  const history = db.prepare('SELECT ts,in_bytes,out_bytes,be_in_bytes,be_out_bytes,sessions,current_sess,srv_up,srv_down,srv_total FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT ?')
+    .all(serverId, Math.min(Number(limit) || 120, 2000));
+  return { current: parseJson(s && s.stats_json, null), current_at: (s && s.stats_at) || null, history: history.reverse() };
+}
+
 /** agent 回传任务结果 */
 function completeTask(taskId, { status, result, error }) {
   const t = db.prepare('SELECT * FROM probe_tasks WHERE id = ?').get(taskId);
@@ -400,5 +433,6 @@ module.exports = {
   createInstallToken, consumeInstallToken, listInstallTokens, hashToken,
   INSTALL_TOKEN_TTL_MINUTES,
   createGroupToken, listGroupTokens, revokeGroupToken, consumeGroupToken,
+  saveStats, getStats,
   GROUP_TOKEN_TTL_MINUTES,
 };

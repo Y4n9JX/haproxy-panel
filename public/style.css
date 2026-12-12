@@ -147,3 +147,16 @@ pre.config{background:var(--bg);border:1px solid var(--line);border-radius:6px;p
 .viz-def-table th{position:sticky;top:0;background:var(--bg2)}
 #g-viz-def:empty{display:none}
 .viz-section-title{position:sticky;top:0;background:var(--bg2);z-index:2}
+
+/* ===== 服务器名称可自定义 / 流量统计 ===== */
+.sname-link{cursor:pointer;color:var(--accent);text-decoration:underline dotted;text-underline-offset:3px}
+.sname-link:hover{color:#7fb4ff}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.num .sub{display:block;font-size:11px;color:var(--muted)}
+.stat-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:14px}
+.stat-cards .card{padding:10px 12px}
+.stat-cards .card .k{font-size:12px;color:var(--muted);margin-bottom:4px}
+.stat-cards .card .num{font-size:17px;font-weight:600}
+.stat-cards .card .num.small{font-size:14px}
+.stat-hint{color:var(--muted);font-size:12px;margin:2px 0 10px}
+.tbl-wrap{overflow:auto;max-height:60vh}

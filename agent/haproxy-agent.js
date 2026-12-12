@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.4.0';
+const AGENT_VERSION = '1.5.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -400,6 +400,152 @@ function rewriteUnitWithKey(key) {
   log('已更新 systemd unit，改用长期 probe_key 凭据。');
 }
 
+
+// ---------- 流量统计（show stat） ----------
+const STAT_SOCKETS = ['/run/haproxy/admin.sock', '/var/run/haproxy/admin.sock', '/run/haproxy.sock'];
+const STAT_TCP = ['127.0.0.1:1999', '127.0.0.1:9999'];
+
+function hasBin(cmd) {
+  try { execFileSync('sh', ['-c', 'command -v ' + cmd + ' >/dev/null 2>&1'], { stdio: 'ignore', timeout: 3000 }); return true; }
+  catch { return false; }
+}
+
+/** 通过 unix socket 读取 haproxy show stat */
+function readStatUnix(sock) {
+  const cmds = [];
+  if (hasBin('socat')) cmds.push("printf 'show stat\\n' | socat -T5 - UNIX-CONNECT:" + sock);
+  if (hasBin('nc')) cmds.push("printf 'show stat\\n' | nc -U -w 5 " + sock);
+  for (const c of cmds) {
+    try {
+      const out = execFileSync('sh', ['-c', c], { encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
+      if (out && out.indexOf('pxname') !== -1) return out;
+    } catch { /* try next */ }
+  }
+  return '';
+}
+
+/** 通过 TCP 读取 haproxy show stat */
+function readStatTcp(addr) {
+  if (!hasBin('nc')) return '';
+  const host = addr.split(':')[0];
+  const port = addr.split(':')[1];
+  const cmd = "printf 'show stat\\n' | nc -w 5 " + host + " " + port;
+  try {
+    const out = execFileSync('sh', ['-c', cmd], { encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
+    if (out && out.indexOf('pxname') !== -1) return out;
+  } catch { /* ignore */ }
+  return '';
+}
+
+function numOf(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+
+/** 解析 show stat CSV */
+function parseStatCsv(text) {
+  const lines = String(text || '').split(/\r?\n/).filter(l => l.trim());
+  let header = null;
+  const rows = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (line.charAt(0) === '#') {
+      const h = line.replace(/^#\s*/, '').split(',').map(x => x.trim());
+      if (h[0] === 'pxname') header = h;
+      continue;
+    }
+    if (!header) continue;
+    const cells = line.split(',');
+    const o = {};
+    for (let i = 0; i < header.length && i < cells.length; i++) o[header[i]] = cells[i];
+    if (o.pxname) rows.push(o);
+  }
+  if (!header) return [];
+  return rows;
+}
+
+/** 采集 haproxy 流量与后端健康状态 */
+function collectStats() {
+  let text = '';
+  for (const sock of STAT_SOCKETS) {
+    if (!fs.existsSync(sock)) continue;
+    text = readStatUnix(sock);
+    if (text) break;
+  }
+  if (!text) {
+    for (const addr of STAT_TCP) {
+      text = readStatTcp(addr);
+      if (text) break;
+    }
+  }
+  if (!text) return { ok: false, error: '无法连接 haproxy stats socket' };
+
+  const rows = parseStatCsv(text);
+  if (!rows.length) return { ok: false, error: 'show stat 无数据' };
+
+  const frontends = [];
+  const backends = [];
+  let srvUp = 0, srvDown = 0, srvTotal = 0;
+  let beIn = 0, beOut = 0;
+
+  for (const r of rows) {
+    const px = r.pxname || '';
+    const sv = r.svname || '';
+    const bin = numOf(r.bin), bout = numOf(r.bout);
+    const stot = numOf(r.stot), scur = numOf(r.scur);
+    if (sv === 'FRONTEND' || sv === 'LISTEN') {
+      frontends.push({ name: px, bin, bout, stot, scur });
+      continue;
+    }
+    if (sv === 'BACKEND') {
+      backends.push({ name: px, bin, bout, stot, scur, servers: [] });
+      beIn += bin; beOut += bout;
+      continue;
+    }
+    // 后端 server 行
+    const be = backends.find(b => b.name === px);
+    const status = String(r.status || '');
+    const isUp = status.indexOf('UP') !== -1;
+    const isDown = status.indexOf('DOWN') !== -1 || status.indexOf('MAINT') !== -1;
+    if (isUp) srvUp++;
+    if (isDown) srvDown++;
+    srvTotal++;
+    beIn += bin; beOut += bout;
+    if (be) {
+      be.servers.push({
+        name: sv, status, bin, bout,
+        check_status: r.check_status || '', check_code: r.check_code || '',
+        last_chk: r.last_chk || '', last_chg: r.last_chg || '',
+        ereq: numOf(r.ereq), econ: numOf(r.econ), eresp: numOf(r.eresp),
+        dreq: numOf(r.dreq), dcon: numOf(r.dcon),
+        scur, stot,
+      });
+    }
+  }
+
+  // 443 入口：优先名字里含 443 的 frontend，否则取流量最大的 frontend
+  let fe = frontends.find(f => /443/.test(f.name)) || null;
+  if (!fe) {
+    fe = frontends.slice().sort((a, b) => (b.bin + b.bout) - (a.bin + a.bout))[0] || null;
+  }
+  const inBytes = fe ? fe.bin : 0;
+  const outBytes = fe ? fe.bout : 0;
+  const sessions = fe ? fe.stot : 0;
+  const currentSessions = fe ? fe.scur : 0;
+
+  return {
+    ok: true,
+    ts: new Date().toISOString(),
+    frontend_name: fe ? fe.name : '',
+    in_bytes: inBytes,
+    out_bytes: outBytes,
+    sessions,
+    current_sessions: currentSessions,
+    backend_in_bytes: beIn,
+    backend_out_bytes: beOut,
+    srv_up: srvUp, srv_down: srvDown, srv_total: srvTotal,
+    frontends,
+    backends,
+  };
+}
+
 // ---------- 任务执行 ----------
 async function handleTask(task) {
   const kind = task.kind;
@@ -579,7 +725,9 @@ async function main() {
         const cfgPath = detectConfigPath();
         const r = readConfig(cfgPath);
         const hash = r.ok ? crypto.createHash('sha256').update(r.content).digest('hex').slice(0, 16) : '';
-        await request('POST', '/api/probe/poll', { probe_key: probeKey, heartbeat: true, config_hash: hash })
+        let stats = null;
+        try { stats = collectStats(); } catch (e) { stats = { ok: false, error: String(e && e.message || e) }; }
+        await request('POST', '/api/probe/poll', { probe_key: probeKey, heartbeat: true, config_hash: hash, stats })
           .catch(() => {});
       }
     } catch (e) {

@@ -179,6 +179,10 @@ route('POST', '/api/probe/poll', async (req, res) => {
   const server = probe.findByProbeKey(key);
   if (!server) return json(res, 401, { error: '探针凭据无效' });
   const tasks = probe.poll(server.id);
+  // 探针顺带上报流量统计（60 秒心跳一次）
+  if (b.stats && typeof b.stats === 'object') {
+    try { probe.saveStats(server.id, b.stats); } catch (e) { /* 统计失败不影响轮询 */ }
+  }
   json(res, 200, { ok: true, server_id: server.id, tasks });
 });
 
@@ -492,6 +496,10 @@ route('POST', '/api/servers', async (req, res) => {
   }
   const g = db.prepare('SELECT id,name,template FROM groups WHERE id = ?').get(b.group_id);
   if (!g) return json(res, 400, { error: 'group not found' });
+  const dupName = db.prepare('SELECT id FROM servers WHERE group_id = ? AND name = ?').get(b.group_id, String(b.name).trim());
+  if (dupName) {
+    return json(res, 409, { error: '该分组下已存在同名服务器：' + String(b.name).trim(), code: 'duplicate_name', group_name: g.name });
+  }
 
   // 导入远端配置作为分组模板（可选）
   const wantImport = !!b.import_config && typeof b.template === 'string' && b.template.trim();
@@ -564,6 +572,17 @@ route('PUT', '/api/servers/:id', async (req, res, p) => {
     importResult = { group_id: g.id, group_name: g.name, overwritten: exists };
   }
 
+  // 名称校验：同组内不允许重名
+  const targetName = String(b.name ?? s.name).trim();
+  if (!targetName) return json(res, 400, { error: '名称不能为空' });
+  const targetGroup = b.group_id ?? s.group_id;
+  if (targetName !== s.name || targetGroup !== s.group_id) {
+    const dup = db.prepare('SELECT id FROM servers WHERE group_id = ? AND name = ? AND id <> ?').get(targetGroup, targetName, p.id);
+    if (dup) {
+      const g = db.prepare('SELECT name FROM groups WHERE id = ?').get(targetGroup);
+      return json(res, 409, { error: '该分组下已存在同名服务器：' + targetName, code: 'duplicate_name', group_name: g ? g.name : '' });
+    }
+  }
   const newMode = b.management_mode === 'ssh' ? 'ssh' : (b.management_mode === 'probe' ? 'probe' : s.management_mode);
   db.prepare(`UPDATE servers SET group_id=?,name=?,host=?,ssh_port=?,username=?,auth_type=?,key_path=?,password_enc=?,
               config_path=?,service_name=?,reload_cmd=?,check_cmd=?,vars=?,extra_config=?,enabled=?,management_mode=?,updated_at=? WHERE id=?`)
@@ -586,6 +605,44 @@ route('PUT', '/api/servers/:id', async (req, res, p) => {
   json(res, 200, rowToServer(db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id)));
 });
 
+// ---- 流量统计 ----
+/** 单台服务器的流量统计（快照 + 历史） */
+route('GET', '/api/servers/:id/stats', (req, res, p, url) => {
+  const s = db.prepare('SELECT id,name,group_id FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  const out = probe.getStats(p.id, url.searchParams.get('limit') || 120);
+  json(res, 200, { server_id: s.id, server_name: s.name, group_id: s.group_id, ...out });
+});
+
+/** 全局 / 分组 流量汇总 */
+route('GET', '/api/stats/traffic', (req, res, p, url) => {
+  const gid = String((url.searchParams.get('group_id') || '').trim());
+  let rows = db.prepare('SELECT * FROM servers').all();
+  if (gid) rows = rows.filter(r => r.group_id === gid);
+  const items = rows.map(r => {
+    const st = parseJson(r.stats_json, null);
+    return {
+      server_id: r.id, server_name: r.name, group_id: r.group_id, stats_at: r.stats_at,
+      in_bytes: st ? Number(st.in_bytes || 0) : 0,
+      out_bytes: st ? Number(st.out_bytes || 0) : 0,
+      backend_in_bytes: st ? Number(st.backend_in_bytes || 0) : 0,
+      backend_out_bytes: st ? Number(st.backend_out_bytes || 0) : 0,
+      sessions: st ? Number(st.sessions || 0) : 0,
+      current_sessions: st ? Number(st.current_sessions || 0) : 0,
+      srv_up: st ? Number(st.srv_up || 0) : 0,
+      srv_down: st ? Number(st.srv_down || 0) : 0,
+      srv_total: st ? Number(st.srv_total || 0) : 0,
+    };
+  });
+  const sum = items.reduce((a, x) => {
+    a.in_bytes += x.in_bytes; a.out_bytes += x.out_bytes;
+    a.backend_in_bytes += x.backend_in_bytes; a.backend_out_bytes += x.backend_out_bytes;
+    a.sessions += x.sessions; a.current_sessions += x.current_sessions;
+    a.srv_up += x.srv_up; a.srv_down += x.srv_down; a.srv_total += x.srv_total;
+    return a;
+  }, { in_bytes: 0, out_bytes: 0, backend_in_bytes: 0, backend_out_bytes: 0, sessions: 0, current_sessions: 0, srv_up: 0, srv_down: 0, srv_total: 0 });
+  json(res, 200, { group_id: gid || '', total: sum, items });
+});
 route('DELETE', '/api/servers/:id', (req, res, p) => {
   db.prepare('DELETE FROM servers WHERE id = ?').run(p.id);
   json(res, 200, { ok: true });

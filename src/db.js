@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS servers (
   management_mode TEXT DEFAULT 'probe',
   machine_id   TEXT DEFAULT '',
   auto_managed INTEGER DEFAULT 0,
+  stats_json   TEXT DEFAULT '',
+  stats_at     TEXT,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   UNIQUE(group_id, name)
@@ -127,7 +129,24 @@ CREATE TABLE IF NOT EXISTS group_installs (
   revoked_at  TEXT
 );
 
+CREATE TABLE IF NOT EXISTS server_stats (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id     TEXT NOT NULL,
+  group_id      TEXT,
+  ts            TEXT NOT NULL,
+  in_bytes      INTEGER DEFAULT 0,
+  out_bytes     INTEGER DEFAULT 0,
+  be_in_bytes   INTEGER DEFAULT 0,
+  be_out_bytes  INTEGER DEFAULT 0,
+  sessions      INTEGER DEFAULT 0,
+  current_sess  INTEGER DEFAULT 0,
+  srv_up        INTEGER DEFAULT 0,
+  srv_down      INTEGER DEFAULT 0,
+  srv_total     INTEGER DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_servers_group ON servers(group_id);
+CREATE INDEX IF NOT EXISTS idx_server_stats_server ON server_stats(server_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_group_installs_group ON group_installs(group_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON probe_tasks(server_id, status);
 CREATE INDEX IF NOT EXISTS idx_logs_created ON sync_logs(created_at DESC);
@@ -151,6 +170,8 @@ ensureColumn('servers', 'last_config', "TEXT DEFAULT ''");
 ensureColumn('servers', 'last_config_at', 'TEXT');
 ensureColumn('servers', 'machine_id', "TEXT DEFAULT ''");
 ensureColumn('servers', 'auto_managed', 'INTEGER DEFAULT 0');
+ensureColumn('servers', 'stats_json', "TEXT DEFAULT ''");
+ensureColumn('servers', 'stats_at', 'TEXT');
 
 // 索引必须在补列之后创建，否则老库会因缺列而启动失败
 db.exec('CREATE INDEX IF NOT EXISTS idx_probe_key ON servers(probe_key)');
@@ -309,6 +330,9 @@ function rowToServer(r) {
     has_last_config: !!String(last_config || '').trim(),
     last_config_at: r.last_config_at || null,
     last_seen: r.last_seen || null,
+    // 流量统计（最近一次探针上报）
+    stats: parseJson(r.stats_json, null),
+    stats_at: r.stats_at || null,
   };
 }
 function publicUser(u) {

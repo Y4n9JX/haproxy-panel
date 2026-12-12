@@ -109,6 +109,24 @@ function agentTag(s) {
   return '<span class="tag">未安装</span>';
 }
 
+/** 字节数格式化 */
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 0) n = 0;
+  if (n < 1024) return n + ' B';
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (v >= 100 ? v.toFixed(0) : v.toFixed(2)) + ' ' + units[i];
+}
+/** 后端健康标签 */
+function healthTag(st) {
+  if (!st) return '<span class="tag">无数据</span>';
+  const up = Number(st.srv_up || 0), down = Number(st.srv_down || 0), total = Number(st.srv_total || 0);
+  if (!total) return '<span class="tag">无数据</span>';
+  if (down > 0) return '<span class="tag err" title="' + down + ' 个后端 DOWN">异常 ' + up + '/' + total + '</span>';
+  return '<span class="tag ok" title="全部后端 UP">正常 ' + up + '/' + total + '</span>';
+}
 function statusTag(s) {
   if (s === 'ok') return '<span class="tag ok">成功</span>';
   if (s === 'error') return '<span class="tag err">失败</span>';
@@ -204,9 +222,9 @@ function viewServers() {
     <button class="btn primary" onclick="editServer()">添加服务器</button>
   </div>
   ${state.servers.length ? `<table>
-    <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>认证</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>
+    <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>认证</th><th>443 总流量</th><th>转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>
     <tbody>${state.servers.map(s => `<tr>
-      <td><b>${esc(s.name)}</b>${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
+      <td><b class="link" title="点击重命名" onclick="renameServer('${s.id}')">${esc(s.name)}</b>${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
       <td><span class="tag">${esc(gname(s.group_id))}</span></td>
       <td>${s.management_mode === 'ssh'
           ? '<span class="mono">${esc(s.username)}@${esc(s.host)}:${s.ssh_port}</span>'
@@ -214,6 +232,17 @@ function viewServers() {
       <td>${s.management_mode === 'ssh'
           ? (s.auth_type === 'password' ? '密码' : '<span class="mono">SSH 密钥</span>')
           : agentTag(s)}</td>
+      <td style="white-space:nowrap">
+        <div title="入口入站 ${fmtBytes(s.stats && s.stats.in_bytes)}">↓ ${fmtBytes(s.stats && s.stats.in_bytes)}</div>
+        <div class="hint" title="入口出站 ${fmtBytes(s.stats && s.stats.out_bytes)}">↑ ${fmtBytes(s.stats && s.stats.out_bytes)}</div>
+        <div class="hint">连接 ${Number((s.stats && s.stats.current_sessions) || 0)}</div>
+      </td>
+      <td style="white-space:nowrap">
+        <div title="转发到后端入站 ${fmtBytes(s.stats && s.stats.backend_in_bytes)}">↓ ${fmtBytes(s.stats && s.stats.backend_in_bytes)}</div>
+        <div class="hint" title="转发到后端出站 ${fmtBytes(s.stats && s.stats.backend_out_bytes)}">↑ ${fmtBytes(s.stats && s.stats.backend_out_bytes)}</div>
+        <div class="hint">会话 ${fmtBytes((s.stats && s.stats.sessions) || 0).replace(/ .*/, '')}</div>
+      </td>
+      <td>${healthTag(s.stats)}<div><button class="btn sm" onclick="showTraffic('${s.id}')">详情</button></div></td>
       <td class="mono" style="color:var(--fg2)">${esc(s.config_path)}</td>
       <td>${s.last_status ? statusTag(s.last_status) : '<span class="tag">未同步</span>'}</td>
       <td style="color:var(--fg2)">${fmtTime(s.last_sync_at)}</td>
@@ -1110,6 +1139,94 @@ window.clearLogs = async function () {
   if (!confirm('确定清空所有同步日志？')) return;
   try { await apiDel('/api/logs'); toast('日志已清空', 'ok'); await loadAll(); render(); }
   catch (e) { toast(e.message, 'err'); }
+};
+
+
+/* ============ 名称自定义 & 流量详情 ============ */
+window.renameServer = async function (id) {
+  const s = state.servers.find(x => x.id === id);
+  if (!s) return;
+  const m = openModal('重命名服务器', `
+    <div class="field"><label>名称</label><input id="rn-name" value="${esc(s.name || '')}" placeholder="例如：香港Glow-Lv1-1"></div>
+    <div class="hint">同一分组内名称不能重复。</div>
+  `, `<button class="btn" data-close>取消</button><button class="btn primary" id="rn-save">保存</button>`);
+  const input = m.querySelector('#rn-name');
+  input.focus();
+  input.select();
+  const save = async () => {
+    const name = input.value.trim();
+    if (!name) { toast('名称不能为空', 'err'); return; }
+    if (name === s.name) { closeModal(); return; }
+    try {
+      await apiPut('/api/servers/' + id, { name });
+      toast('名称已更新', 'ok');
+      closeModal();
+      await loadAll(); render();
+    } catch (e) {
+      toast(e.message || ('保存失败：' + e.status), 'err');
+    }
+  };
+  m.querySelector('#rn-save').onclick = save;
+  input.onkeydown = e => { if (e.key === 'Enter') save(); };
+};
+
+window.showTraffic = async function (id) {
+  const s = state.servers.find(x => x.id === id);
+  openModal('流量统计 · ' + (s ? s.name : ''), '<div class="loading">加载中…</div>');
+  let d;
+  try { d = await apiGet('/api/servers/' + id + '/stats?limit=60'); }
+  catch (e) { openModal('流量统计', '<div class="hint">加载失败：' + esc(e.message) + '</div>'); return; }
+  const cur = d.current || null;
+  const bes = (cur && cur.backends) || [];
+  const beRows = bes.map(b => {
+    const servers = (b.servers || []).map(sv => {
+      const st = String(sv.status || '');
+      const cls = st.indexOf('UP') !== -1 ? 'ok' : (st.indexOf('DOWN') !== -1 ? 'err' : 'warn');
+      return `<tr>
+        <td class="mono">${esc(sv.name)}</td>
+        <td><span class="tag ${cls}">${esc(st || '-')}</span></td>
+        <td class="mono">${esc(sv.check_status || '-')}</td>
+        <td class="mono">${esc(sv.last_chk || '-')}</td>
+        <td class="mono">${fmtBytes(sv.bin)}</td>
+        <td class="mono">${fmtBytes(sv.bout)}</td>
+        <td class="mono">${Number(sv.ereq || 0)}/${Number(sv.econ || 0)}/${Number(sv.eresp || 0)}</td>
+        <td class="mono">${Number(sv.dreq || 0)}/${Number(sv.dcon || 0)}</td>
+      </tr>`;
+    }).join('');
+    return `<tr><td colspan="8" style="background:var(--bg2);padding-top:10px">
+        <b class="mono">${esc(b.name)}</b> <span class="hint">入 ${fmtBytes(b.bin)} / 出 ${fmtBytes(b.bout)} / 会话 ${Number(b.stot || 0)}</span>
+      </td></tr>
+      ${servers || '<tr><td colspan="8" class="hint">（无后端服务器明细）</td></tr>'}`;
+  }).join('');
+
+  const hist = (d.history || []).map(h => `<tr>
+    <td class="mono">${esc(fmtTime(h.ts))}</td>
+    <td class="mono">${fmtBytes(h.in_bytes)}</td>
+    <td class="mono">${fmtBytes(h.out_bytes)}</td>
+    <td class="mono">${fmtBytes(h.be_in_bytes)}</td>
+    <td class="mono">${fmtBytes(h.be_out_bytes)}</td>
+    <td class="mono">${Number(h.srv_up || 0)}/${Number(h.srv_total || 0)}</td>
+  </tr>`).join('');
+
+  openModal('流量统计 · ' + (d.server_name || ''), `
+    <div class="cards" style="margin-bottom:12px">
+      <div class="card"><div class="lbl">443 入站</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.in_bytes)}</div></div>
+      <div class="card"><div class="lbl">443 出站</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.out_bytes)}</div></div>
+      <div class="card"><div class="lbl">转发后端(入)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_in_bytes)}</div></div>
+      <div class="card"><div class="lbl">转发后端(出)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_out_bytes)}</div></div>
+      <div class="card"><div class="lbl">当前连接</div><div class="num" style="font-size:17px">${Number((cur && cur.current_sessions) || 0)}</div></div>
+      <div class="card"><div class="lbl">后端健康</div><div class="num" style="font-size:17px">${healthTag(cur)}</div></div>
+    </div>
+    <div class="hint" style="margin-bottom:8px">数据时间：${esc(fmtTime(d.current_at))} · 入口：${esc((cur && cur.frontend_name) || '-')}</div>
+    <div class="panel"><h3>后端服务器明细</h3>
+      <table><thead><tr><th>后端服务器</th><th>状态</th><th>检查</th><th>上次检查</th><th>入站</th><th>出站</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
+      <tbody>${beRows || '<tr><td colspan="8" class="hint">暂无数据</td></tr>'}</tbody></table>
+    </div>
+    <div class="panel"><h3>历史采样</h3>
+      <table><thead><tr><th>时间</th><th>入站</th><th>出站</th><th>后端入</th><th>后端出</th><th>UP/总</th></tr></thead>
+      <tbody>${hist || '<tr><td colspan="6" class="hint">暂无历史</td></tr>'}</tbody></table>
+    </div>
+  `, '<button class="btn" data-close>关闭</button>');
 };
 
 /* ============ topbar user ============ */
