@@ -99,6 +99,22 @@ function fmtTime(t) {
   const d = new Date(t);
   return isNaN(d) ? t : d.toLocaleString('zh-CN', { hour12: false });
 }
+/** 服务器地址显示：SSH 模式为 user@host:port，探针模式为服务器 IP（副行显示 hostname） */
+function serverAddr(s) {
+  if (s.management_mode === 'ssh') {
+    return '<span class="mono">' + esc(s.username) + '@' + esc(s.host) + ':' + (s.ssh_port || 22) + '</span>';
+  }
+  const ip = String(s.host || '').trim();
+  let hn = '';
+  try {
+    const info = typeof s.agent_info === 'string' ? JSON.parse(s.agent_info) : (s.agent_info || {});
+    hn = String(info.hostname || '').trim();
+  } catch (e) { hn = ''; }
+  if (!ip) return '<span class="mono">—</span>';
+  return '<span class="mono">' + esc(ip) + '</span>' +
+    (hn ? '<div class="hint" title="主机名">' + esc(hn) + '</div>' : '');
+}
+
 /** Agent 在线状态标签 */
 function agentTag(s) {
   const online = s.agent_status === 'online';
@@ -273,9 +289,7 @@ function viewServers() {
     <tbody>${state.servers.map(s => `<tr>
       <td><b class="link" title="点击重命名" onclick="renameServer('${s.id}')">${esc(s.name)}</b>${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
       <td><span class="tag">${esc(gname(s.group_id))}</span></td>
-      <td>${s.management_mode === 'ssh'
-          ? '<span class="mono">${esc(s.username)}@${esc(s.host)}:${s.ssh_port}</span>'
-          : '<span class="mono">探针</span>'}</td>
+      <td>${serverAddr(s)}</td>
       <td>${s.management_mode === 'ssh'
           ? (s.auth_type === 'password' ? '密码' : '<span class="mono">SSH 密钥</span>')
           : agentTag(s)}</td>
