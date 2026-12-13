@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.9.1';
+const AGENT_VERSION = '1.9.2';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -527,12 +527,21 @@ function serverAbnormalReasons(r) {
   // 也可能是多层状态（"L7OK L4OK"），因此取每个 token 判断，全部正常才算正常
   const chkRaw = String(r.check_status || '').toUpperCase();
   const chkTokens = chkRaw.split(/\s+/).filter(Boolean);
-  const chk = chkTokens.length ? chkTokens[chkTokens.length - 1] : '';
   if (status.indexOf('MAINT') !== -1) reasons.push('MAINT');
   if (status.indexOf('DOWN') !== -1) reasons.push('DOWN');
   if (status.indexOf('NOLB') !== -1) reasons.push('NOLB');
-  const chkBad = chkTokens.some(t => t !== 'L4OK' && t !== 'L7OK' && t !== 'L7PART' && t !== '*');
-  if (chkTokens.length && chkBad) reasons.push('check=' + chkRaw.trim());
+  // 硬故障（DOWN/MAINT/NOLB）才算异常；后端仍在服务（status 以 UP 开头）时，
+  // 健康检查超时（如 "UP 2/3" + L4TOUT）只是抖动，单独记为 warning，不计入异常。
+  const hardDown = reasons.length > 0;
+  const stillServing = /(^|\s|\/)UP(\s|\/|$)/.test(status.toUpperCase());
+  if (chkTokens.length) {
+    const chkBad = chkTokens.some(t => t !== 'L4OK' && t !== 'L7OK' && t !== 'L7PART' && t !== '*');
+    if (chkBad) {
+      reasons.push('check=' + chkRaw.trim());
+      // 仍在服务但健康检查抖动 → 只是告警，不算异常
+      if (!hardDown && stillServing) reasons.warning = true;
+    }
+  }
   return reasons;
 }
 
@@ -589,7 +598,7 @@ function collectStats() {
       const be = {
         name: px, bin, bout, stot, scur,
         status: beStatus,
-        servers: [], abnormal: [],
+        servers: [], abnormal: [], warning: [],
         srv_up: 0, srv_down: 0, srv_total: 0,
         // backend 整体被停用（MAINT/DOWN/NOLB）也视为异常
         backend_abnormal: /MAINT|DOWN|NOLB/.test(beStatus),
@@ -626,14 +635,15 @@ function collectStats() {
       errors: serverErrorCounts(r).errors,
       dreq: numOf(r.dreq), dcon: numOf(r.dcon),
       scur: scur, stot: stot,
-      abnormal: reasons.length > 0,
-      reasons: reasons,
+      abnormal: reasons.length > 0 && !reasons.warning,
+      warning: !!reasons.warning,
+      reasons: reasons.filter(r => r !== 'warning'),
     };
 
     let be = beMap.get(px);
     if (!be) {
       // 找不到父 BACKEND 的 server 行，兜底建一个
-      be = { name: px, bin: 0, bout: 0, stot: 0, scur: 0, servers: [], abnormal: [], srv_up: 0, srv_down: 0, srv_total: 0 };
+      be = { name: px, bin: 0, bout: 0, stot: 0, scur: 0, servers: [], abnormal: [], warning: [], srv_up: 0, srv_down: 0, srv_total: 0 };
       backends.push(be);
       beMap.set(px, be);
     }
@@ -642,6 +652,7 @@ function collectStats() {
     if (isUp) be.srv_up++;
     if (isDown) be.srv_down++;
     if (item.abnormal) be.abnormal.push({ name: sv, status: status, reasons: reasons, errors: item.errors });
+    else if (item.warning) (be.warning = be.warning || []).push({ name: sv, status: status, reasons: reasons, errors: item.errors });
   }
 
   // ---- 443 入口：优先名字里含 443 的 frontend，否则取流量最大的 frontend ----
@@ -659,7 +670,14 @@ function collectStats() {
   const beIn = beAggSeen > 0 ? beAggIn : beSrvIn;
   const beOut = beAggSeen > 0 ? beAggOut : beSrvOut;
 
-  const abnormalTotal = backends.reduce((a, b) => a + b.abnormal.length, 0);
+  for (const b of backends) {
+    b.abnormal = Array.isArray(b.abnormal) ? b.abnormal : [];
+    b.warning = Array.isArray(b.warning) ? b.warning : [];
+    b.abnormal_count = b.abnormal.length;
+    b.warning_count = b.warning.length;
+  }
+  const abnormalTotal = backends.reduce((a, b) => a + b.abnormal_count, 0);
+  const warningTotal = backends.reduce((a, b) => a + b.warning_count, 0);
 
   return {
     ok: true,
@@ -673,6 +691,7 @@ function collectStats() {
     backend_out_bytes: beOut,
     srv_up: srvUp, srv_down: srvDown, srv_total: srvTotal,
     abnormal_total: abnormalTotal,
+    warning_total: warningTotal,
     frontends: frontends,
     backends: backends,
   };

@@ -124,12 +124,17 @@ function healthTag(st) {
   if (!st) return '<span class="tag">无数据</span>';
   const up = Number(st.srv_up || 0), down = Number(st.srv_down || 0), total = Number(st.srv_total || 0);
   const abn = abnormalList(st);
+  const warn = warningList(st);
   const beAbn = (Array.isArray(st.backends) ? st.backends : []).filter(b => b.backend_abnormal).map(b => b.name);
   const tip = abn.length ? '异常后端：\n' + abn.map(a => a.name + ' (' + (a.reasons || []).join(',') + ')').join('\n')
     : (beAbn.length ? '后端整体被停用：\n' + beAbn.join('\n') : '');
+  const wtip = warn.length ? '告警（仍在服务，健康检查抖动）：\n' + warn.map(a => a.name + ' (' + (a.reasons || []).join(',') + ')').join('\n') : '';
   if (!total) return '<span class="tag">无数据</span>';
   if (down > 0 || abn.length || beAbn.length) {
     return '<span class="tag err" title="' + esc(tip || (down + ' 个后端 DOWN')) + '">异常 ' + up + '/' + total + (abn.length ? ' ⚠' + abn.length : '') + '</span>';
+  }
+  if (warn.length) {
+    return '<span class="tag warn" title="' + esc(wtip) + '">正常 ' + up + '/' + total + ' ⚠' + warn.length + '</span>';
   }
   return '<span class="tag ok" title="全部后端 UP">正常 ' + up + '/' + total + '</span>';
 }
@@ -146,6 +151,24 @@ function abnormalList(st) {
       const sv = (b.servers || []);
       for (const s of sv) {
         if (s.abnormal) out.push({ backend: b.name, name: s.name, status: s.status, reasons: s.reasons || [] });
+      }
+    }
+  }
+  return out;
+}
+
+/** 提取所有「告警」级别后端（仍在服务，健康检查抖动） */
+function warningList(st) {
+  if (!st) return [];
+  const out = [];
+  const bes = Array.isArray(st.backends) ? st.backends : [];
+  for (const b of bes) {
+    const wns = Array.isArray(b.warning) ? b.warning : [];
+    for (const a of wns) out.push({ backend: b.name, name: a.name, status: a.status, reasons: a.reasons || [] });
+    if (!wns.length) {
+      const sv = (b.servers || []);
+      for (const s of sv) {
+        if (s.warning) out.push({ backend: b.name, name: s.name, status: s.status, reasons: s.reasons || [] });
       }
     }
   }
@@ -1222,9 +1245,16 @@ window.showTraffic = async function (id) {
 
   // 异常后端徽标
   const abnBadge = (b) => {
+    let out = '';
     const n = Number(b.abnormal_count || 0);
-    if (!n) return '';
-    return ' <span class="tag err" title="' + esc((b.abnormal || []).map(a => a.name + ': ' + (a.reasons || []).join(',')).join('\n')) + '">⚠ ' + n + ' 个异常</span>';
+    if (n) {
+      out += ' <span class="tag err" title="' + esc((b.abnormal || []).map(a => a.name + ': ' + (a.reasons || []).join(',')).join('\n')) + '">⚠ ' + n + ' 个异常</span>';
+    }
+    const wn = Number(b.warning_count || 0);
+    if (wn) {
+      out += ' <span class="tag warn" title="' + esc((b.warning || []).map(a => a.name + ': ' + (a.reasons || []).join(',')).join('\n')) + '">⚠ ' + wn + ' 个告警</span>';
+    }
+    return out;
   };
 
   const beRows = bes.map(b => {
@@ -1234,7 +1264,7 @@ window.showTraffic = async function (id) {
       const reasons = sv.reasons || [];
       const abnTag = sv.abnormal
         ? ' <span class="tag err" title="' + esc(reasons.join(', ')) + '">异常</span>'
-        : '';
+        : (sv.warning ? ' <span class="tag warn" title="' + esc(reasons.join(', ')) + '">告警</span>' : '');
       const reasonText = reasons.length ? ' <span class="hint">' + esc(reasons.join(' / ')) + '</span>' : '';
       const errCount = Number(sv.errors || 0);
       const errText = errCount > 0 ? ' <span class="hint" title="haproxy 开机以来的累计错误数，仅供参考">累计错误 ' + errCount + '</span>' : '';
