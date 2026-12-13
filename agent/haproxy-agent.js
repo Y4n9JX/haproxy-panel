@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.7.0';
+const AGENT_VERSION = '1.8.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -467,7 +467,16 @@ function parseStatCsv(text) {
 
 /** 采集 haproxy 流量与后端健康状态 */
 
-/** 判定单个后端服务器是否异常，返回异常原因数组（空数组=正常） */
+/**
+ * 判定单个后端服务器是否异常，返回异常原因数组（空数组=正常）。
+ *
+ * 只依据「当前状态」判定：
+ *   - status 含 MAINT / DOWN / NOLB
+ *   - check_status 不是 L4OK / L7OK / L7PART
+ *
+ * 注意：haproxy 的 econ / eresp 是开机以来的**累计**计数，历史上有过一次失败就会一直大于 0，
+ * 用它判定会把所有后端永久标成异常，因此只作为提示信息单独展示，不计入异常。
+ */
 function serverAbnormalReasons(r) {
   const reasons = [];
   const status = String(r.status || '');
@@ -476,8 +485,12 @@ function serverAbnormalReasons(r) {
   if (status.indexOf('DOWN') !== -1) reasons.push('DOWN');
   if (status.indexOf('NOLB') !== -1) reasons.push('NOLB');
   if (chk && chk !== 'L4OK' && chk !== 'L7OK' && chk !== 'L7PART') reasons.push('check=' + chk);
-  if (numOf(r.econ) + numOf(r.eresp) > 0) reasons.push('err=' + (numOf(r.econ) + numOf(r.eresp)));
   return reasons;
+}
+
+/** 提取后端的累计错误计数（仅提示用） */
+function serverErrorCounts(r) {
+  return { econ: numOf(r.econ), eresp: numOf(r.eresp), errors: numOf(r.econ) + numOf(r.eresp) };
 }
 
 /**
@@ -524,10 +537,14 @@ function collectStats() {
       continue;
     }
     if (sv === 'BACKEND') {
+      const beStatus = String(r.status || '');
       const be = {
         name: px, bin, bout, stot, scur,
+        status: beStatus,
         servers: [], abnormal: [],
         srv_up: 0, srv_down: 0, srv_total: 0,
+        // backend 整体被停用（MAINT/DOWN/NOLB）也视为异常
+        backend_abnormal: /MAINT|DOWN|NOLB/.test(beStatus),
       };
       backends.push(be);
       beMap.set(px, be);
@@ -558,6 +575,7 @@ function collectStats() {
       check_status: r.check_status || '', check_code: r.check_code || '',
       last_chk: r.last_chk || '', last_chg: r.last_chg || '',
       ereq: numOf(r.ereq), econ: numOf(r.econ), eresp: numOf(r.eresp),
+      errors: serverErrorCounts(r).errors,
       dreq: numOf(r.dreq), dcon: numOf(r.dcon),
       scur: scur, stot: stot,
       abnormal: reasons.length > 0,
@@ -575,7 +593,7 @@ function collectStats() {
     be.srv_total++;
     if (isUp) be.srv_up++;
     if (isDown) be.srv_down++;
-    if (item.abnormal) be.abnormal.push({ name: sv, status: status, reasons: reasons });
+    if (item.abnormal) be.abnormal.push({ name: sv, status: status, reasons: reasons, errors: item.errors });
   }
 
   // ---- 443 入口：优先名字里含 443 的 frontend，否则取流量最大的 frontend ----

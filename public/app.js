@@ -124,9 +124,11 @@ function healthTag(st) {
   if (!st) return '<span class="tag">无数据</span>';
   const up = Number(st.srv_up || 0), down = Number(st.srv_down || 0), total = Number(st.srv_total || 0);
   const abn = abnormalList(st);
-  const tip = abn.length ? '异常后端：\n' + abn.map(a => a.name + ' (' + (a.reasons || []).join(',') + ')').join('\n') : '';
+  const beAbn = (Array.isArray(st.backends) ? st.backends : []).filter(b => b.backend_abnormal).map(b => b.name);
+  const tip = abn.length ? '异常后端：\n' + abn.map(a => a.name + ' (' + (a.reasons || []).join(',') + ')').join('\n')
+    : (beAbn.length ? '后端整体被停用：\n' + beAbn.join('\n') : '');
   if (!total) return '<span class="tag">无数据</span>';
-  if (down > 0 || abn.length) {
+  if (down > 0 || abn.length || beAbn.length) {
     return '<span class="tag err" title="' + esc(tip || (down + ' 个后端 DOWN')) + '">异常 ' + up + '/' + total + (abn.length ? ' ⚠' + abn.length : '') + '</span>';
   }
   return '<span class="tag ok" title="全部后端 UP">正常 ' + up + '/' + total + '</span>';
@@ -1234,6 +1236,8 @@ window.showTraffic = async function (id) {
         ? ' <span class="tag err" title="' + esc(reasons.join(', ')) + '">异常</span>'
         : '';
       const reasonText = reasons.length ? ' <span class="hint">' + esc(reasons.join(' / ')) + '</span>' : '';
+      const errCount = Number(sv.errors || 0);
+      const errText = errCount > 0 ? ' <span class="hint" title="haproxy 开机以来的累计错误数，仅供参考">累计错误 ' + errCount + '</span>' : '';
       return `<tr>
         <td class="mono">${esc(sv.name)}${abnTag}</td>
         <td><span class="tag ${cls}">${esc(st || '-')}</span></td>
@@ -1241,18 +1245,19 @@ window.showTraffic = async function (id) {
         <td class="mono">${esc(sv.last_chk || '-')}</td>
         <td class="mono">${fmtBytes(sv.bin)}</td>
         <td class="mono">${fmtBytes(sv.bout)}</td>
-        <td class="mono">${Number(sv.ereq || 0)}/${Number(sv.econ || 0)}/${Number(sv.eresp || 0)}${reasonText}</td>
+        <td class="mono">${Number(sv.ereq || 0)}/${Number(sv.econ || 0)}/${Number(sv.eresp || 0)}${reasonText}${errText}</td>
         <td class="mono">${Number(sv.dreq || 0)}/${Number(sv.dcon || 0)}</td>
       </tr>`;
     }).join('');
     const abn = (b.abnormal || []);
+    const beAbnTag = b.backend_abnormal ? ' <span class="tag err" title="该后端整体被停用(MAINT/DOWN/NOLB)">后端停用</span>' : '';
     const abnRows = abn.length
       ? '<tr><td colspan="8" style="background:var(--bg2);color:var(--err)">异常后端：' +
           esc(abn.map(a => a.name + '(' + (a.reasons || []).join(',') + ')').join('  ')) + '</td></tr>'
       : '';
     const updown = Number(b.srv_up || 0) + '/' + Number(b.srv_total || 0);
     return `<tr><td colspan="8" style="background:var(--bg2);padding-top:10px">
-        <b class="mono">${esc(b.name)}</b>${abnBadge(b)} <span class="hint">UP ${updown} / 入 ${fmtBytes(b.bin)} / 出 ${fmtBytes(b.bout)} / 会话 ${Number(b.stot || 0)}</span>
+        <b class="mono">${esc(b.name)}</b>${abnBadge(b)}${beAbnTag} <span class="hint">UP ${updown} / 入 ${fmtBytes(b.bin)} / 出 ${fmtBytes(b.bout)} / 会话 ${Number(b.stot || 0)}</span>
       </td></tr>
       ${servers || '<tr><td colspan="8" class="hint">（无后端服务器明细）</td></tr>'}
       ${abnRows}`;
