@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.8.0';
+const AGENT_VERSION = '1.9.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -480,11 +480,16 @@ function parseStatCsv(text) {
 function serverAbnormalReasons(r) {
   const reasons = [];
   const status = String(r.status || '');
-  const chk = String(r.check_status || '').toUpperCase();
+  // haproxy 的 check_status 可能带前缀（如 "* L4OK" 表示检查进行中），
+  // 也可能是多层状态（"L7OK L4OK"），因此取每个 token 判断，全部正常才算正常
+  const chkRaw = String(r.check_status || '').toUpperCase();
+  const chkTokens = chkRaw.split(/\s+/).filter(Boolean);
+  const chk = chkTokens.length ? chkTokens[chkTokens.length - 1] : '';
   if (status.indexOf('MAINT') !== -1) reasons.push('MAINT');
   if (status.indexOf('DOWN') !== -1) reasons.push('DOWN');
   if (status.indexOf('NOLB') !== -1) reasons.push('NOLB');
-  if (chk && chk !== 'L4OK' && chk !== 'L7OK' && chk !== 'L7PART') reasons.push('check=' + chk);
+  const chkBad = chkTokens.some(t => t !== 'L4OK' && t !== 'L7OK' && t !== 'L7PART' && t !== '*');
+  if (chkTokens.length && chkBad) reasons.push('check=' + chkRaw.trim());
   return reasons;
 }
 
