@@ -279,8 +279,12 @@ function completeTask(taskId, { status, result, error }) {
   db.prepare('UPDATE probe_tasks SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ?')
     .run(st, JSON.stringify(result || {}), error || '', now(), taskId);
 
-  if (st === 'error') {
+  // 兼容性错误（agent 版本过旧、任务类型不认识）不代表服务器异常，不污染 last_status
+  const compatError = /未知任务类型|unknown task type/i.test(String(error || ''));
+  if (st === 'error' && !compatError) {
     db.prepare('UPDATE servers SET last_status = ?, updated_at = ? WHERE id = ?').run('error', now(), t.server_id);
+  } else if (st === 'ok') {
+    db.prepare('UPDATE servers SET last_status = ?, updated_at = ? WHERE id = ?').run('ok', now(), t.server_id);
   }
   return db.prepare('SELECT * FROM probe_tasks WHERE id = ?').get(taskId);
 }
