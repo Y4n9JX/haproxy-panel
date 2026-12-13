@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.9.0';
+const AGENT_VERSION = '1.9.1';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -110,8 +110,32 @@ if (!probeKey && !explicitToken) {
 }
 
 // ---------- HTTP 客户端（零依赖） ----------
-function request(method, urlPath, bodyObj, extraHeaders) {
-  return new Promise((resolve, reject) => {
+// Node >= 19 默认开启 HTTP keep-alive 连接复用，而面板端 Node 默认 5s 就关闭空闲连接，
+// agent 复用「已被服务端关闭」的 socket 时会抛 socket hang up（表现为该机状态/流量为空）。
+// 这里显式关闭连接复用，并对瞬时网络错误做退避重试。
+const HTTP_AGENT = new (require('node:http').Agent)({ keepAlive: false, maxSockets: 4 });
+const HTTPS_AGENT = new (require('node:https').Agent)({ keepAlive: false, maxSockets: 4 });
+
+// 可重试的瞬时错误（连接被断开、超时等）；HTTP 4xx/5xx 属于业务错误，不重试。
+const TRANSIENT_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT',
+  'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'EAI_AGAIN',
+]);
+const TRANSIENT_MSGS = ['socket hang up', '请求超时', 'socket closed', 'premature close', 'connection reset'];
+
+function isTransient(err) {
+  if (!err) return false;
+  if (err.code && TRANSIENT_CODES.has(err.code)) return true;
+  const msg = String(err.message || '');
+  return TRANSIENT_MSGS.some(function (t) { return msg.indexOf(t) >= 0; });
+}
+
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+
+function requestOnce(method, urlPath, bodyObj, extraHeaders) {
+  return new Promise(function (resolve, reject) {
     let u;
     try { u = new URL(urlPath, PANEL); } catch (e) { return reject(e); }
     const data = bodyObj === undefined ? null : Buffer.from(JSON.stringify(bodyObj), 'utf8');
@@ -120,17 +144,19 @@ function request(method, urlPath, bodyObj, extraHeaders) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = data.length;
     }
-    const mod = u.protocol === 'https:' ? require('node:https') : require('node:http');
+    const isHttps = u.protocol === 'https:';
+    const mod = isHttps ? require('node:https') : require('node:http');
     const req = mod.request(
       {
         protocol: u.protocol,
         hostname: u.hostname,
-        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        port: u.port || (isHttps ? 443 : 80),
         path: u.pathname + u.search,
         method,
         headers,
         timeout: 30000,
         rejectUnauthorized: false,
+        agent: isHttps ? HTTPS_AGENT : HTTP_AGENT,
       },
       res => {
         const chunks = [];
@@ -138,7 +164,7 @@ function request(method, urlPath, bodyObj, extraHeaders) {
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           let json = null;
-          try { json = JSON.parse(text); } catch { /* 非 JSON */ }
+          try { json = JSON.parse(text); } catch (e) { /* 非 JSON */ }
           if (res.statusCode >= 200 && res.statusCode < 300) return resolve(json);
           const e = new Error('HTTP ' + res.statusCode + ' ' + (json && json.error ? json.error : text.slice(0, 200)));
           e.status = res.statusCode;
@@ -148,12 +174,29 @@ function request(method, urlPath, bodyObj, extraHeaders) {
       }
     );
     req.on('error', reject);
-    req.on('timeout', () => { req.destroy(new Error('请求超时')); });
+    req.on('timeout', () => { req.destroy(Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' })); });
     if (data) req.write(data);
     req.end();
   });
 }
 
+// 对瞬时网络错误做指数退避重试，避免单次 socket 抖动直接导致上报/任务失败。
+async function request(method, urlPath, bodyObj, extraHeaders) {
+  const maxAttempts = 3;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await requestOnce(method, urlPath, bodyObj, extraHeaders);
+    } catch (e) {
+      lastErr = e;
+      if (!isTransient(e) || attempt === maxAttempts) throw e;
+      const wait = 1000 * Math.pow(2, attempt - 1);
+      err('请求失败（' + e.message + '），' + wait + 'ms 后重试 ' + attempt + '/' + maxAttempts);
+      await sleep(wait);
+    }
+  }
+  throw lastErr;
+}
 // ---------- 本机 haproxy 探测 ----------
 function fileExists(p) {
   try { return fs.statSync(p).isFile(); } catch { return false; }

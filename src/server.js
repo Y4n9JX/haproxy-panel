@@ -88,6 +88,7 @@ function json(res, code, data) {
   const body = JSON.stringify(data);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
+    'Connection': 'close',
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
@@ -801,6 +802,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   serveStatic(req, res, pathname);
+
+// keep-alive 超时：Node 默认 5s，而 agent 轮询间隔正好 5s，容易在服务端关闭空闲连接的瞬间复用已失效的 socket，
+// 导致 agent 侧 socket hang up（面板上表现为该机状态/流量为空）。放宽到 120s。
+server.keepAliveTimeout = 120000;
+server.headersTimeout = 130000;
 });
 
 // ---------------- bootstrap ----------------
