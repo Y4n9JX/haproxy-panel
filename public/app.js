@@ -123,9 +123,31 @@ function fmtBytes(n) {
 function healthTag(st) {
   if (!st) return '<span class="tag">无数据</span>';
   const up = Number(st.srv_up || 0), down = Number(st.srv_down || 0), total = Number(st.srv_total || 0);
+  const abn = abnormalList(st);
+  const tip = abn.length ? '异常后端：\n' + abn.map(a => a.name + ' (' + (a.reasons || []).join(',') + ')').join('\n') : '';
   if (!total) return '<span class="tag">无数据</span>';
-  if (down > 0) return '<span class="tag err" title="' + down + ' 个后端 DOWN">异常 ' + up + '/' + total + '</span>';
+  if (down > 0 || abn.length) {
+    return '<span class="tag err" title="' + esc(tip || (down + ' 个后端 DOWN')) + '">异常 ' + up + '/' + total + (abn.length ? ' ⚠' + abn.length : '') + '</span>';
+  }
   return '<span class="tag ok" title="全部后端 UP">正常 ' + up + '/' + total + '</span>';
+}
+
+/** 从统计快照中提取所有异常后端（跨 backend 汇总） */
+function abnormalList(st) {
+  if (!st) return [];
+  const out = [];
+  const bes = Array.isArray(st.backends) ? st.backends : [];
+  for (const b of bes) {
+    const abs = Array.isArray(b.abnormal) ? b.abnormal : [];
+    for (const a of abs) out.push({ backend: b.name, name: a.name, status: a.status, reasons: a.reasons || [] });
+    if (!abs.length) {
+      const sv = (b.servers || []);
+      for (const s of sv) {
+        if (s.abnormal) out.push({ backend: b.name, name: s.name, status: s.status, reasons: s.reasons || [] });
+      }
+    }
+  }
+  return out;
 }
 function statusTag(s) {
   if (s === 'ok') return '<span class="tag ok">成功</span>';
@@ -1195,53 +1217,80 @@ window.showTraffic = async function (id) {
   catch (e) { openModal('流量统计', '<div class="hint">加载失败：' + esc(e.message) + '</div>'); return; }
   const cur = d.current || null;
   const bes = (cur && cur.backends) || [];
+
+  // 异常后端徽标
+  const abnBadge = (b) => {
+    const n = Number(b.abnormal_count || 0);
+    if (!n) return '';
+    return ' <span class="tag err" title="' + esc((b.abnormal || []).map(a => a.name + ': ' + (a.reasons || []).join(',')).join('\n')) + '">⚠ ' + n + ' 个异常</span>';
+  };
+
   const beRows = bes.map(b => {
     const servers = (b.servers || []).map(sv => {
       const st = String(sv.status || '');
       const cls = st.indexOf('UP') !== -1 ? 'ok' : (st.indexOf('DOWN') !== -1 ? 'err' : 'warn');
+      const reasons = sv.reasons || [];
+      const abnTag = sv.abnormal
+        ? ' <span class="tag err" title="' + esc(reasons.join(', ')) + '">异常</span>'
+        : '';
+      const reasonText = reasons.length ? ' <span class="hint">' + esc(reasons.join(' / ')) + '</span>' : '';
       return `<tr>
-        <td class="mono">${esc(sv.name)}</td>
+        <td class="mono">${esc(sv.name)}${abnTag}</td>
         <td><span class="tag ${cls}">${esc(st || '-')}</span></td>
         <td class="mono">${esc(sv.check_status || '-')}</td>
         <td class="mono">${esc(sv.last_chk || '-')}</td>
         <td class="mono">${fmtBytes(sv.bin)}</td>
         <td class="mono">${fmtBytes(sv.bout)}</td>
-        <td class="mono">${Number(sv.ereq || 0)}/${Number(sv.econ || 0)}/${Number(sv.eresp || 0)}</td>
+        <td class="mono">${Number(sv.ereq || 0)}/${Number(sv.econ || 0)}/${Number(sv.eresp || 0)}${reasonText}</td>
         <td class="mono">${Number(sv.dreq || 0)}/${Number(sv.dcon || 0)}</td>
       </tr>`;
     }).join('');
+    const abn = (b.abnormal || []);
+    const abnRows = abn.length
+      ? '<tr><td colspan="8" style="background:var(--bg2);color:var(--err)">异常后端：' +
+          esc(abn.map(a => a.name + '(' + (a.reasons || []).join(',') + ')').join('  ')) + '</td></tr>'
+      : '';
+    const updown = Number(b.srv_up || 0) + '/' + Number(b.srv_total || 0);
     return `<tr><td colspan="8" style="background:var(--bg2);padding-top:10px">
-        <b class="mono">${esc(b.name)}</b> <span class="hint">入 ${fmtBytes(b.bin)} / 出 ${fmtBytes(b.bout)} / 会话 ${Number(b.stot || 0)}</span>
+        <b class="mono">${esc(b.name)}</b>${abnBadge(b)} <span class="hint">UP ${updown} / 入 ${fmtBytes(b.bin)} / 出 ${fmtBytes(b.bout)} / 会话 ${Number(b.stot || 0)}</span>
       </td></tr>
-      ${servers || '<tr><td colspan="8" class="hint">（无后端服务器明细）</td></tr>'}`;
+      ${servers || '<tr><td colspan="8" class="hint">（无后端服务器明细）</td></tr>'}
+      ${abnRows}`;
   }).join('');
 
-  const hist = (d.history || []).map(h => `<tr>
-    <td class="mono">${esc(fmtTime(h.ts))}</td>
-    <td class="mono">${fmtBytes(h.in_bytes)}</td>
-    <td class="mono">${fmtBytes(h.out_bytes)}</td>
-    <td class="mono">${fmtBytes(h.be_in_bytes)}</td>
-    <td class="mono">${fmtBytes(h.be_out_bytes)}</td>
-    <td class="mono">${Number(h.srv_up || 0)}/${Number(h.srv_total || 0)}</td>
+  // 每日流量（按天聚合的日增量）
+  const daily = (d.daily || []).map(x => `<tr>
+    <td class="mono">${esc(x.date)}</td>
+    <td class="mono">${fmtBytes(x.in_bytes)}</td>
+    <td class="mono">${fmtBytes(x.out_bytes)}</td>
+    <td class="mono">${fmtBytes(x.be_in_bytes)}</td>
+    <td class="mono">${fmtBytes(x.be_out_bytes)}</td>
+    <td class="mono">${Number(x.srv_up || 0)}/${Number(x.srv_total || 0)}</td>
   </tr>`).join('');
+
+  const totalIn = (d.daily || []).reduce((a, x) => a + Number(x.in_bytes || 0), 0);
+  const totalBe = (d.daily || []).reduce((a, x) => a + Number(x.be_out_bytes || 0), 0);
 
   openModal('流量统计 · ' + (d.server_name || ''), `
     <div class="cards" style="margin-bottom:12px">
-      <div class="card"><div class="lbl">443 入站</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.in_bytes)}</div></div>
-      <div class="card"><div class="lbl">443 出站</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.out_bytes)}</div></div>
+      <div class="card"><div class="lbl">443 入站(累计)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.in_bytes)}</div></div>
+      <div class="card"><div class="lbl">443 出站(累计)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.out_bytes)}</div></div>
       <div class="card"><div class="lbl">转发后端(入)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_in_bytes)}</div></div>
       <div class="card"><div class="lbl">转发后端(出)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_out_bytes)}</div></div>
       <div class="card"><div class="lbl">当前连接</div><div class="num" style="font-size:17px">${Number((cur && cur.current_sessions) || 0)}</div></div>
       <div class="card"><div class="lbl">后端健康</div><div class="num" style="font-size:17px">${healthTag(cur)}</div></div>
+      <div class="card"><div class="lbl">统计天数</div><div class="num" style="font-size:17px">${(d.daily || []).length}</div></div>
+      <div class="card"><div class="lbl">累计日入站</div><div class="num" style="font-size:17px">${fmtBytes(totalIn)}</div></div>
+      <div class="card"><div class="lbl">累计日转发后端</div><div class="num" style="font-size:17px">${fmtBytes(totalBe)}</div></div>
     </div>
     <div class="hint" style="margin-bottom:8px">数据时间：${esc(fmtTime(d.current_at))} · 入口：${esc((cur && cur.frontend_name) || '-')}</div>
     <div class="panel"><h3>后端服务器明细</h3>
       <table><thead><tr><th>后端服务器</th><th>状态</th><th>检查</th><th>上次检查</th><th>入站</th><th>出站</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
       <tbody>${beRows || '<tr><td colspan="8" class="hint">暂无数据</td></tr>'}</tbody></table>
     </div>
-    <div class="panel"><h3>历史采样</h3>
-      <table><thead><tr><th>时间</th><th>入站</th><th>出站</th><th>后端入</th><th>后端出</th><th>UP/总</th></tr></thead>
-      <tbody>${hist || '<tr><td colspan="6" class="hint">暂无历史</td></tr>'}</tbody></table>
+    <div class="panel"><h3>每日流量</h3>
+      <table><thead><tr><th>日期</th><th>入站</th><th>出站</th><th>后端入</th><th>后端出</th><th>UP/总</th></tr></thead>
+      <tbody>${daily || '<tr><td colspan="6" class="hint">暂无每日统计</td></tr>'}</tbody></table>
     </div>
   `, '<button class="btn" data-close>关闭</button>');
 };

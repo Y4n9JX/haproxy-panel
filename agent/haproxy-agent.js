@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.6.0';
+const AGENT_VERSION = '1.7.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -466,6 +466,27 @@ function parseStatCsv(text) {
 }
 
 /** 采集 haproxy 流量与后端健康状态 */
+
+/** 判定单个后端服务器是否异常，返回异常原因数组（空数组=正常） */
+function serverAbnormalReasons(r) {
+  const reasons = [];
+  const status = String(r.status || '');
+  const chk = String(r.check_status || '').toUpperCase();
+  if (status.indexOf('MAINT') !== -1) reasons.push('MAINT');
+  if (status.indexOf('DOWN') !== -1) reasons.push('DOWN');
+  if (status.indexOf('NOLB') !== -1) reasons.push('NOLB');
+  if (chk && chk !== 'L4OK' && chk !== 'L7OK' && chk !== 'L7PART') reasons.push('check=' + chk);
+  if (numOf(r.econ) + numOf(r.eresp) > 0) reasons.push('err=' + (numOf(r.econ) + numOf(r.eresp)));
+  return reasons;
+}
+
+/**
+ * 采集 haproxy 流量与后端健康状态。
+ *
+ * 注意：haproxy 的 show stat 输出中，server 行可能出现在其所属 BACKEND 行之前
+ * （backend 名与 server 名排序不一致时很常见），因此这里采用两遍解析：
+ *   第一遍建立 BACKEND 索引，第二遍再把 server 行回填进对应的 backend。
+ */
 function collectStats() {
   let text = '';
   for (const sock of STAT_SOCKETS) {
@@ -486,9 +507,13 @@ function collectStats() {
 
   const frontends = [];
   const backends = [];
+  const beMap = new Map();
+  const serverRows = [];
   let srvUp = 0, srvDown = 0, srvTotal = 0;
-  let beIn = 0, beOut = 0;
+  let beAggIn = 0, beAggOut = 0, beAggSeen = 0;   // BACKEND 行汇总流量
+  let beSrvIn = 0, beSrvOut = 0;                  // server 行累加流量（兜底）
 
+  // ---- 第一遍：frontend / backend 行 ----
   for (const r of rows) {
     const px = r.pxname || '';
     const sv = r.svname || '';
@@ -499,32 +524,61 @@ function collectStats() {
       continue;
     }
     if (sv === 'BACKEND') {
-      backends.push({ name: px, bin, bout, stot, scur, servers: [] });
-      beIn += bin; beOut += bout;
+      const be = {
+        name: px, bin, bout, stot, scur,
+        servers: [], abnormal: [],
+        srv_up: 0, srv_down: 0, srv_total: 0,
+      };
+      backends.push(be);
+      beMap.set(px, be);
+      beAggIn += bin; beAggOut += bout; beAggSeen++;
       continue;
     }
-    // 后端 server 行
-    const be = backends.find(b => b.name === px);
+    // 后端 server 行：先收集，第二遍再回填
+    serverRows.push({ px: px, r: r });
+  }
+
+  // ---- 第二遍：server 行回填 ----
+  for (const pair of serverRows) {
+    const px = pair.px, r = pair.r;
+    const sv = r.svname || '';
+    const bin = numOf(r.bin), bout = numOf(r.bout);
+    const scur = numOf(r.scur), stot = numOf(r.stot);
     const status = String(r.status || '');
-    const isUp = status.indexOf('UP') !== -1;
+    const isUp = status.indexOf('UP') !== -1 && status.indexOf('DOWN') === -1;
     const isDown = status.indexOf('DOWN') !== -1 || status.indexOf('MAINT') !== -1;
     if (isUp) srvUp++;
     if (isDown) srvDown++;
     srvTotal++;
-    beIn += bin; beOut += bout;
-    if (be) {
-      be.servers.push({
-        name: sv, status, bin, bout,
-        check_status: r.check_status || '', check_code: r.check_code || '',
-        last_chk: r.last_chk || '', last_chg: r.last_chg || '',
-        ereq: numOf(r.ereq), econ: numOf(r.econ), eresp: numOf(r.eresp),
-        dreq: numOf(r.dreq), dcon: numOf(r.dcon),
-        scur, stot,
-      });
+    beSrvIn += bin; beSrvOut += bout;
+
+    const reasons = serverAbnormalReasons(r);
+    const item = {
+      name: sv, status: status, bin: bin, bout: bout,
+      check_status: r.check_status || '', check_code: r.check_code || '',
+      last_chk: r.last_chk || '', last_chg: r.last_chg || '',
+      ereq: numOf(r.ereq), econ: numOf(r.econ), eresp: numOf(r.eresp),
+      dreq: numOf(r.dreq), dcon: numOf(r.dcon),
+      scur: scur, stot: stot,
+      abnormal: reasons.length > 0,
+      reasons: reasons,
+    };
+
+    let be = beMap.get(px);
+    if (!be) {
+      // 找不到父 BACKEND 的 server 行，兜底建一个
+      be = { name: px, bin: 0, bout: 0, stot: 0, scur: 0, servers: [], abnormal: [], srv_up: 0, srv_down: 0, srv_total: 0 };
+      backends.push(be);
+      beMap.set(px, be);
     }
+    be.servers.push(item);
+    be.srv_total++;
+    if (isUp) be.srv_up++;
+    if (isDown) be.srv_down++;
+    if (item.abnormal) be.abnormal.push({ name: sv, status: status, reasons: reasons });
   }
 
-  // 443 入口：优先名字里含 443 的 frontend，否则取流量最大的 frontend
+  // ---- 443 入口：优先名字里含 443 的 frontend，否则取流量最大的 frontend ----
   let fe = frontends.find(f => /443/.test(f.name)) || null;
   if (!fe) {
     fe = frontends.slice().sort((a, b) => (b.bin + b.bout) - (a.bin + a.bout))[0] || null;
@@ -534,19 +588,27 @@ function collectStats() {
   const sessions = fe ? fe.stot : 0;
   const currentSessions = fe ? fe.scur : 0;
 
+  // 后端总流量：优先用 BACKEND 汇总行（避免与 server 行重复计数），
+  // 若无 BACKEND 行（如只有 server 行）则退化为 server 行累加
+  const beIn = beAggSeen > 0 ? beAggIn : beSrvIn;
+  const beOut = beAggSeen > 0 ? beAggOut : beSrvOut;
+
+  const abnormalTotal = backends.reduce((a, b) => a + b.abnormal.length, 0);
+
   return {
     ok: true,
     ts: new Date().toISOString(),
     frontend_name: fe ? fe.name : '',
     in_bytes: inBytes,
     out_bytes: outBytes,
-    sessions,
+    sessions: sessions,
     current_sessions: currentSessions,
     backend_in_bytes: beIn,
     backend_out_bytes: beOut,
     srv_up: srvUp, srv_down: srvDown, srv_total: srvTotal,
-    frontends,
-    backends,
+    abnormal_total: abnormalTotal,
+    frontends: frontends,
+    backends: backends,
   };
 }
 

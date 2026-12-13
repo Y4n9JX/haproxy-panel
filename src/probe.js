@@ -264,11 +264,72 @@ function num(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** 时区偏移（分钟），用于按天聚合 */
+const TZ_OFFSET_MIN = 8 * 60;
+
+/** 把 ISO 时间戳转换成本地日期字符串（YYYY-MM-DD） */
+function localDate(ts) {
+  const d = new Date(String(ts || ''));
+  if (isNaN(d.getTime())) return '';
+  return new Date(d.getTime() + TZ_OFFSET_MIN * 60000).toISOString().slice(0, 10);
+}
+
+/**
+ * 按天聚合流量。
+ *
+ * server_stats 存的是 haproxy 的累计计数，所以每日流量 = 当天最后一条 − 基准值，
+ * 基准值取「当天零点之前最近一条快照」；没有则视为从 0 开始。
+ * 若 haproxy 中途重启导致计数归零，差分会出现负值，这里钳制为 0。
+ */
+function aggregateDaily(rows) {
+  const byDay = new Map();
+  for (const r of rows) {
+    const day = localDate(r.ts);
+    if (!day) continue;
+    if (!byDay.has(day)) byDay.set(day, []);
+    byDay.get(day).push(r);
+  }
+  const days = Array.from(byDay.keys()).sort();
+  const out = [];
+  let prevLast = null;
+  for (const day of days) {
+    const list = byDay.get(day);
+    const first = list[0];
+    const last = list[list.length - 1];
+    const base = prevLast || { in_bytes: 0, out_bytes: 0, be_in_bytes: 0, be_out_bytes: 0 };
+    const diff = (a, b) => Math.max(0, Number(a || 0) - Number(b || 0));
+    out.push({
+      date: day,
+      in_bytes: diff(last.in_bytes, base.in_bytes),
+      out_bytes: diff(last.out_bytes, base.out_bytes),
+      be_in_bytes: diff(last.be_in_bytes, base.be_in_bytes),
+      be_out_bytes: diff(last.be_out_bytes, base.be_out_bytes),
+      sessions: diff(last.sessions, base.sessions),
+      srv_up: Number(last.srv_up || 0),
+      srv_down: Number(last.srv_down || 0),
+      srv_total: Number(last.srv_total || 0),
+      samples: list.length,
+    });
+    prevLast = last;
+  }
+  return out.reverse();
+}
+
 function getStats(serverId, limit) {
   const s = db.prepare('SELECT stats_json, stats_at FROM servers WHERE id = ?').get(serverId);
-  const history = db.prepare('SELECT ts,in_bytes,out_bytes,be_in_bytes,be_out_bytes,sessions,current_sess,srv_up,srv_down,srv_total FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT ?')
-    .all(serverId, Math.min(Number(limit) || 120, 2000));
-  return { current: parseJson(s && s.stats_json, null), current_at: (s && s.stats_at) || null, history: history.reverse() };
+  // 全部历史（最多 2000 条 ≈ 33 天，用于按天聚合）
+  const all = db.prepare('SELECT ts,in_bytes,out_bytes,be_in_bytes,be_out_bytes,sessions,current_sess,srv_up,srv_down,srv_total FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000')
+    .all(serverId);
+  const asc = all.slice().reverse();
+  const lim = Math.min(Number(limit) || 120, 2000);
+  const history = asc.slice(Math.max(0, asc.length - lim));
+  const daily = aggregateDaily(asc);
+  return {
+    current: parseJson(s && s.stats_json, null),
+    current_at: (s && s.stats_at) || null,
+    history: history,
+    daily: daily,
+  };
 }
 
 /** agent 回传任务结果 */
