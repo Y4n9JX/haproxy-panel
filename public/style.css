@@ -160,3 +160,14 @@ td.num .sub{display:block;font-size:11px;color:var(--muted)}
 .stat-cards .card .num.small{font-size:14px}
 .stat-hint{color:var(--muted);font-size:12px;margin:2px 0 10px}
 .tbl-wrap{overflow:auto;max-height:60vh}
+
+/* ===== 服务器列表按分组折叠 ===== */
+.grp-head td{background:var(--bg3);cursor:pointer;user-select:none}
+.grp-head:hover td{background:#263041}
+.grp-head-inner{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.grp-caret{color:var(--acc);font-size:12px;width:12px;display:inline-block}
+.grp-head-inner b{font-size:13px}
+.grp-head-inner .hint{white-space:nowrap}
+.grp-ops{margin-left:auto;display:flex;gap:6px}
+.grp-closed tr:not(.grp-head){display:none}
+.grp-head td .btn{pointer-events:auto}

@@ -278,17 +278,42 @@ function viewGroups() {
     : '<div class="empty">还没有分组</div>'}`;
 }
 
-function viewServers() {
-  const gname = id => (state.groups.find(g => g.id === id) || {}).name || '—';
-  return `
-  <div class="row" style="margin-bottom:14px">
-    <button class="btn primary" onclick="editServer()">添加服务器</button>
-  </div>
-  ${state.servers.length ? `<table>
-    <thead><tr><th>名称</th><th>分组</th><th>地址</th><th>认证</th><th>443 总流量</th><th>转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>
-    <tbody>${state.servers.map(s => `<tr>
+/* 服务器列表按分组折叠状态（localStorage 持久化） */
+const SRV_GROUPS_KEY = 'hp.srv.groups';
+function loadGroupOpen() {
+  try { return JSON.parse(localStorage.getItem(SRV_GROUPS_KEY) || '{}') || {}; }
+  catch (e) { return {}; }
+}
+function saveGroupOpen(o) {
+  try { localStorage.setItem(SRV_GROUPS_KEY, JSON.stringify(o)); } catch (e) {}
+}
+function isGroupOpen(id) {
+  const o = loadGroupOpen();
+  return o[id] !== false;
+}
+window.toggleGroup = function (id) {
+  const o = loadGroupOpen();
+  o[id] = !(o[id] !== false);
+  saveGroupOpen(o);
+  render();
+};
+window.toggleAllGroups = function (collapse) {
+  const o = {};
+  state.groups.forEach(g => { if (!collapse) o[g.id] = true; });
+  saveGroupOpen(o);
+  render();
+};
+window.setGroupOpen = function (id, open) {
+  const o = loadGroupOpen();
+  o[id] = !!open;
+  saveGroupOpen(o);
+  render();
+};
+
+/** 单台服务器行 */
+function serverRowHtml(s) {
+  return `<tr>
       <td><b class="link" title="点击重命名" onclick="renameServer('${s.id}')">${esc(s.name)}</b>${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
-      <td><span class="tag">${esc(gname(s.group_id))}</span></td>
       <td>${serverAddr(s)}</td>
       <td>${s.management_mode === 'ssh'
           ? (s.auth_type === 'password' ? '密码' : '<span class="mono">SSH 密钥</span>')
@@ -316,8 +341,79 @@ function viewServers() {
         <button class="btn sm primary" onclick="syncServer('${s.id}')">同步</button>
         <button class="btn sm" onclick="editServer('${s.id}')">编辑</button>
         <button class="btn sm danger" onclick="delServer('${s.id}')">删除</button>
-      </td></tr>`).join('')}</tbody></table>`
-    : '<div class="empty">还没有服务器</div>'}`;
+      </td></tr>`;
+}
+
+/** 分组汇总统计 */
+function groupSummary(ss) {
+  let inB = 0, outB = 0, bIn = 0, bOut = 0, online = 0, up = 0, down = 0, total = 0;
+  ss.forEach(s => {
+    const st = s.stats || {};
+    inB += Number(st.in_bytes || 0); outB += Number(st.out_bytes || 0);
+    bIn += Number(st.backend_in_bytes || 0); bOut += Number(st.backend_out_bytes || 0);
+    if (s.agent_status === 'online') online++;
+    up += Number(st.srv_up || 0); down += Number(st.srv_down || 0); total += Number(st.srv_total || 0);
+  });
+  return { inB, outB, bIn, bOut, online, up, down, total, count: ss.length };
+}
+
+function viewServers() {
+  if (!state.servers.length) {
+    return `
+  <div class="row" style="margin-bottom:14px">
+    <button class="btn primary" onclick="editServer()">添加服务器</button>
+  </div>
+  <div class="empty">还没有服务器</div>`;
+  }
+  // 按分组归类（无分组的放最后）
+  const groups = state.groups.map(g => ({ g, ss: state.servers.filter(s => s.group_id === g.id) }))
+    .filter(x => x.ss.length);
+  const orphan = state.servers.filter(s => !state.groups.some(g => g.id === s.group_id));
+  if (orphan.length) groups.push({ g: { id: '__orphan__', name: '未分组' }, ss: orphan });
+
+  const head = `<table>
+    <thead><tr><th>名称</th><th>地址</th><th>认证</th><th>443 总流量</th><th>转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
+
+  const bodies = groups.map(({ g, ss }) => {
+    const open = isGroupOpen(g.id);
+    const sum = groupSummary(ss);
+    const health = sum.total
+      ? (sum.down > 0
+          ? `<span class="tag err">异常 ${sum.up}/${sum.total}</span>`
+          : `<span class="tag ok">正常 ${sum.up}/${sum.total}</span>`)
+      : '<span class="tag">无数据</span>';
+    return `
+    <tbody class="${open ? 'grp-open' : 'grp-closed'}">
+      <tr class="grp-head" data-grp="${esc(g.id)}" onclick="toggleGroup('${esc(g.id)}')">
+        <td colspan="10">
+          <div class="grp-head-inner">
+            <span class="grp-caret">${open ? '▾' : '▸'}</span>
+            <b>${esc(g.name)}</b>
+            <span class="tag">${sum.count} 台</span>
+            <span class="tag ${sum.online === sum.count ? 'ok' : (sum.online ? 'warn' : 'err')}">在线 ${sum.online}/${sum.count}</span>
+            <span class="hint" title="该组 443 端口总流量">↓ ${fmtBytes(sum.inB)} ↑ ${fmtBytes(sum.outB)}</span>
+            <span class="hint" title="该组转发到后端的流量">后端 ↓ ${fmtBytes(sum.bIn)} ↑ ${fmtBytes(sum.bOut)}</span>
+            ${health}
+            <span class="grp-ops" onclick="event.stopPropagation()">
+              ${g.id === '__orphan__' ? '' : `<button class="btn sm" onclick="openGroup('${esc(g.id)}')">管理</button>
+              <button class="btn sm" onclick="groupInstallCmd('${esc(g.id)}')">组装机</button>`}
+              ${g.id === '__orphan__' ? '' : `<button class="btn sm primary" onclick="syncGroup('${esc(g.id)}')">同步本组</button>`}
+            </span>
+          </div>
+        </td>
+      </tr>
+      ${ss.map(serverRowHtml).join('')}
+    </tbody>`;
+  }).join('');
+
+  return `
+  <div class="row" style="margin-bottom:14px">
+    <button class="btn primary" onclick="editServer()">添加服务器</button>
+    <button class="btn" onclick="toggleAllGroups(false)">全部展开</button>
+    <button class="btn" onclick="toggleAllGroups(true)">全部收起</button>
+    <span class="hint">共 ${state.servers.length} 台服务器 / ${groups.length} 个分组，点击分组行可展开收起</span>
+  </div>
+  ${head}${bodies}</table>`;
 }
 
 function viewLogs() {
