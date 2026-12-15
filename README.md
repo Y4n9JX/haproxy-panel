@@ -176,6 +176,21 @@ node tests/test-e2e.js
 
 ---
 
+## Agent 版本与新特性（1.10.x）
+
+| 能力 | 说明 |
+|---|---|
+| 自动更新 | Agent 启动后 30 秒、以及每 30 分钟检查 GitHub 最新提交并自更新（systemd `Restart=on-failure` 拉起新版） |
+| 环境变量开关 | `HAPROXY_AGENT_AUTO_UPDATE=0` 关闭自动更新；`HAPROXY_AGENT_AUTO_UPDATE_INTERVAL_MS` 调间隔；`AGENT_REPO` 换仓库 |
+| haproxy 检测与安装 | 安装 Agent 时检测本机 haproxy，未安装则询问是否安装（`--install-haproxy` / `--skip-haproxy`）；面板「同步」前也会自动检查并补装 |
+| 面板下发升级 | 探针模式下服务器列表的「升级」按钮，调用 `POST /api/servers/:id/upgrade-agent` 远程升级 Agent |
+| 回源地址上报 | Agent 上报 haproxy stats 中的 `addr` 字段，流量统计弹窗新增「转发到」列，显示实际回源 IP:端口 |
+| 版本强制检测 | 重跑安装命令时，若本地 Agent 缺少 `ensure_haproxy` 特性会自动强制下载新版 |
+
+> 旧版 Agent（1.9.x）不认识 `upgrade` / `ensure_haproxy` 任务，需重新执行安装命令升级。
+
+---
+
 ## License
 
 MIT
