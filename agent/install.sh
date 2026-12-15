@@ -225,6 +225,8 @@ if [ "$FORCE" -eq 1 ] || [ ! -f "$INSTALL_DIR/haproxy-agent.js" ]; then
   NEED_DOWNLOAD=1
 elif ! grep -q "group-token" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
   NEED_DOWNLOAD=1
+elif ! grep -q "ensure_haproxy" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null; then
+  NEED_DOWNLOAD=1
 elif [ -n "$REMOTE_VER" ] && [ -n "$LOCAL_VER" ]; then
   LOWEST=$(printf '%s\n%s\n' "$LOCAL_VER" "$REMOTE_VER" | sort -V | head -n1)
   if [ "$LOWEST" != "$REMOTE_VER" ]; then
