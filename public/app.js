@@ -135,6 +135,10 @@ function fmtBytes(n) {
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return (v >= 100 ? v.toFixed(0) : v.toFixed(2)) + ' ' + units[i];
 }
+/** 计数格式化（会话数、连接数等） */
+function fmtCount(n) {
+  return (Number(n) || 0).toLocaleString('zh-CN');
+}
 /** 后端健康标签 */
 function healthTag(st) {
   if (!st) return '<span class="tag">无数据</span>';
@@ -321,12 +325,12 @@ function serverRowHtml(s) {
       <td style="white-space:nowrap">
         <div title="入口入站 ${fmtBytes(s.stats && s.stats.in_bytes)}">↓ ${fmtBytes(s.stats && s.stats.in_bytes)}</div>
         <div class="hint" title="入口出站 ${fmtBytes(s.stats && s.stats.out_bytes)}">↑ ${fmtBytes(s.stats && s.stats.out_bytes)}</div>
-        <div class="hint">连接 ${Number((s.stats && s.stats.current_sessions) || 0)}</div>
+        <div class="hint" title="当前活跃连接数（frontend scur）">当前连接 ${fmtCount((s.stats && s.stats.current_sessions) || 0)}</div>
       </td>
       <td style="white-space:nowrap">
         <div title="转发到后端入站 ${fmtBytes(s.stats && s.stats.backend_in_bytes)}">↓ ${fmtBytes(s.stats && s.stats.backend_in_bytes)}</div>
         <div class="hint" title="转发到后端出站 ${fmtBytes(s.stats && s.stats.backend_out_bytes)}">↑ ${fmtBytes(s.stats && s.stats.backend_out_bytes)}</div>
-        <div class="hint">会话 ${fmtBytes((s.stats && s.stats.sessions) || 0).replace(/ .*/, '')}</div>
+        <div class="hint" title="自 haproxy 上次重启以来的累计连接总数（frontend stot）">累计会话 ${fmtCount((s.stats && s.stats.sessions) || 0)}</div>
       </td>
       <td>${healthTag(s.stats)}<div><button class="btn sm" onclick="showTraffic('${s.id}')">详情</button></div></td>
       <td class="mono" style="color:var(--fg2)">${esc(s.config_path)}</td>
@@ -372,7 +376,7 @@ function viewServers() {
   if (orphan.length) groups.push({ g: { id: '__orphan__', name: '未分组' }, ss: orphan });
 
   const head = `<table>
-    <thead><tr><th>名称</th><th>地址</th><th>认证</th><th>443 总流量</th><th>转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
+    <thead><tr><th>名称</th><th>地址</th><th>认证</th><th title="haproxy 443 frontend 的累计流量（bin/bout）">443 总流量</th><th title="转发到后端 server 的累计流量（bin/bout）">转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
 
   const bodies = groups.map(({ g, ss }) => {
     const open = isGroupOpen(g.id);
