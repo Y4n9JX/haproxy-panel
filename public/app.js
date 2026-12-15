@@ -1274,7 +1274,10 @@ window.showTraffic = async function (id) {
   const beRows = bes.map(b => {
     const servers = (b.servers || []).map(sv => {
       const st = String(sv.status || '');
-      const cls = st.indexOf('UP') !== -1 ? 'ok' : (st.indexOf('DOWN') !== -1 ? 'err' : 'warn');
+      const noCheck = /no\s*check/i.test(st);
+      // 未配置健康检查（no check）属于正常在线，只是没有检查数据
+      const cls = noCheck ? 'ok' : (st.indexOf('UP') !== -1 ? 'ok' : (st.indexOf('DOWN') !== -1 ? 'err' : 'warn'));
+      const stText = noCheck ? '正常(无检查)' : (st || '-');
       const reasons = sv.reasons || [];
       const abnTag = sv.abnormal
         ? ' <span class="tag err" title="' + esc(reasons.join(', ')) + '">异常</span>'
@@ -1284,7 +1287,7 @@ window.showTraffic = async function (id) {
       const errText = errCount > 0 ? ' <span class="hint" title="haproxy 开机以来的累计错误数，仅供参考">累计错误 ' + errCount + '</span>' : '';
       return `<tr>
         <td class="mono">${esc(sv.name)}${abnTag}</td>
-        <td><span class="tag ${cls}">${esc(st || '-')}</span></td>
+        <td><span class="tag ${cls}">${esc(stText)}</span></td>
         <td class="mono">${esc(sv.check_status || '-')}</td>
         <td class="mono">${esc(sv.last_chk || '-')}</td>
         <td class="mono">${fmtBytes(sv.bin)}</td>

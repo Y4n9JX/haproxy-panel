@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.9.2';
+const AGENT_VERSION = '1.9.3';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -508,7 +508,18 @@ function parseStatCsv(text) {
   return rows;
 }
 
-/** 采集 haproxy 流量与后端健康状态 */
+/**
+ * 判断 server 行是否处于「未配置健康检查」状态。
+ *
+ * haproxy 对没有 check 选项的 server 行，status 字段输出 "no check"（或 "no check" 变体）。
+ * 这类 server 本身没有任何健康检查数据，不能因为状态里没有 "UP" 就判成未上线，
+ * 否则整台机器会显示成 0/N（实际转发是正常的）。
+ */
+function isNoCheck(status) {
+  const s = String(status || '').trim().toUpperCase();
+  if (!s) return false;
+  return s === 'NO CHECK' || s === 'NOCHECK' || s.indexOf('NO CHECK') !== -1;
+}
 
 /**
  * 判定单个后端服务器是否异常，返回异常原因数组（空数组=正常）。
@@ -619,8 +630,12 @@ function collectStats() {
     const bin = numOf(r.bin), bout = numOf(r.bout);
     const scur = numOf(r.scur), stot = numOf(r.stot);
     const status = String(r.status || '');
-    const isUp = status.indexOf('UP') !== -1 && status.indexOf('DOWN') === -1;
-    const isDown = status.indexOf('DOWN') !== -1 || status.indexOf('MAINT') !== -1;
+    const noCheck = isNoCheck(status);
+    // 未配置健康检查的 server 没有 UP/DOWN 概念，只要不是硬故障就算「在线」
+    const isUp = noCheck
+      ? !(status.indexOf('DOWN') !== -1 || status.indexOf('MAINT') !== -1 || status.indexOf('NOLB') !== -1)
+      : (status.indexOf('UP') !== -1 && status.indexOf('DOWN') === -1);
+    const isDown = status.indexOf('DOWN') !== -1 || status.indexOf('MAINT') !== -1 || status.indexOf('NOLB') !== -1;
     if (isUp) srvUp++;
     if (isDown) srvDown++;
     srvTotal++;
