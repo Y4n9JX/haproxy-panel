@@ -1,4 +1,49 @@
 /**
+ * 归一化 agent 上报的 stats。
+ *
+ * 背景：haproxy 对**未配置健康检查**（server 行没有 check 选项）的后端，
+ * stats 的 status 字段输出 "no check"，既没有 UP 也没有 DOWN。
+ * 老版本 agent 只把含 "UP" 的状态计为在线，导致这类机器整体显示 0/N（实际转发正常）。
+ *
+ * 这里在面板端再兜一层：把 "no check" 的 server 归一化为在线，
+ * 并重算 srv_up / srv_down 及各 backend 的计数。
+ * 这样即使目标机上的 agent 版本较旧，面板也能给出正确的健康度。
+ */
+function normalizeStats(stats) {
+  if (!stats || typeof stats !== 'object') return stats;
+  const isNoCheck = (st) => /no\s*check/i.test(String(st || ''));
+
+  const backends = Array.isArray(stats.backends) ? stats.backends : null;
+  if (!backends) return stats;
+
+  let up = 0, down = 0, total = 0;
+  for (const b of backends) {
+    const servers = Array.isArray(b.servers) ? b.servers : [];
+    let bUp = 0, bDown = 0;
+    for (const sv of servers) {
+      const st = String(sv.status || '');
+      const hard = st.indexOf('DOWN') !== -1 || st.indexOf('MAINT') !== -1 || st.indexOf('NOLB') !== -1;
+      if (isNoCheck(st)) {
+        // 未配置健康检查：没有 UP/DOWN 概念，非硬故障即视为在线
+        if (!hard) { bUp++; up++; } else { bDown++; down++; }
+      } else {
+        if (st.indexOf('UP') !== -1 && !hard) { bUp++; up++; }
+        else if (hard) { bDown++; down++; }
+      }
+      total++;
+    }
+    b.srv_up = bUp;
+    b.srv_down = bDown;
+    b.srv_total = servers.length;
+  }
+
+  stats.srv_up = up;
+  stats.srv_down = down;
+  stats.srv_total = total;
+  return stats;
+}
+
+/**
  * 探针模式核心：中心端。
  *
  * 与「中心 SSH 登录被管机」相反，这里是被管机上的 agent 主动连接中心：
@@ -240,6 +285,7 @@ function poll(serverId) {
 
 function saveStats(serverId, stats) {
   if (!stats || typeof stats !== 'object') return null;
+  stats = normalizeStats(stats);
   const srv = db.prepare('SELECT id, group_id FROM servers WHERE id = ?').get(serverId);
   if (!srv) return null;
   const ts = now();
@@ -528,6 +574,6 @@ module.exports = {
   createInstallToken, consumeInstallToken, listInstallTokens, hashToken,
   INSTALL_TOKEN_TTL_MINUTES,
   createGroupToken, listGroupTokens, revokeGroupToken, consumeGroupToken,
-  saveStats, getStats,
+  saveStats, getStats, normalizeStats,
   GROUP_TOKEN_TTL_MINUTES,
 };

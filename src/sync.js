@@ -156,7 +156,8 @@ async function probeTestServer(server, timeoutMs) {
     return { ok: false, ms, version: '', hostname: '', output: err, mode: 'probe' };
   }
   const r = done.result || {};
-  const st = r.stats || {};
+  // 面板端归一化：把未配置健康检查（no check）的后端计为在线，兼容旧版 agent
+  const st = probe.normalizeStats(r.stats || {});
   const lines = [];
   lines.push('模式: 探针（agent 主动回传）');
   lines.push('主机名: ' + (r.hostname || ''));
