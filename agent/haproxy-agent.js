@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.10.0';
+const AGENT_VERSION = '1.10.1';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -829,6 +829,15 @@ async function handleTask(task) {
     };
   }
 
+  if (kind === 'upgrade') {
+    // 面板下发升级：检查 GitHub 上是否有更新版本，有则替换自身并退出（由 systemd 拉起新版）
+    const updated = await selfUpdate();
+    if (updated) {
+      return { upgraded: true, message: '已更新到新版本，agent 即将重启', from: AGENT_VERSION };
+    }
+    return { upgraded: false, message: '已是最新版本 (' + AGENT_VERSION + ')', from: AGENT_VERSION };
+  }
+
   if (kind === 'ensure_haproxy') {
     // 同步前的环境准备：确认 haproxy 已安装；没有则安装发行版最新版。
     // 只安装 haproxy 包本身，不改任何配置文件。
@@ -985,7 +994,7 @@ async function selfUpdate() {
     fs.chmodSync(selfPath, 0o755);
     log('自动更新：已从 ' + remote.ver + ' 更新（当前 ' + AGENT_VERSION + '），正在重启…');
     // 退出码 1 让 systemd Restart=on-failure 拉起新版本
-    setTimeout(() => process.exit(1), 500);
+    setTimeout(() => process.exit(1), 3000);
     return true;
   } catch (e) {
     err('自动更新失败: ' + e.message);

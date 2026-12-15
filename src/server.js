@@ -674,6 +674,31 @@ route('POST', '/api/servers/:id/install-token', async (req, res, p) => {
   }
 });
 
+/** 升级该服务器的 agent 到最新版（探针模式） */
+route('POST', '/api/servers/:id/upgrade-agent', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  if (sync.modeOf(s) !== 'probe') {
+    return json(res, 400, { error: '仅探针模式支持远程升级 agent（SSH 模式请用安装命令重装）' });
+  }
+  try {
+    const task = probe.createTask(s.id, 'upgrade', {});
+    const done = await probe.waitTask(task.id, Number(process.env.PROBE_UPGRADE_TIMEOUT_MS || 120000));
+    if (!done) return json(res, 200, { ok: false, message: '探针未响应（可能离线或版本过旧，请用安装命令重装）' });
+    if (done.status !== 'ok') return json(res, 200, { ok: false, message: done.error || '升级失败' });
+    const r = done.result || {};
+    sync.logSync({
+      serverId: s.id, serverName: s.name, groupId: s.group_id,
+      action: 'upgrade-agent', status: 'ok',
+      message: r.message || 'agent 升级任务完成', changes: {},
+    });
+    json(res, 200, { ok: true, message: r.message || 'agent 升级任务完成', upgraded: !!r.upgraded, from: r.from || s.agent_version });
+  } catch (e) {
+    json(res, 200, { ok: false, message: String(e.message || e) });
+  }
+});
+
 route('POST', '/api/servers/:id/test', async (req, res, p) => {
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });

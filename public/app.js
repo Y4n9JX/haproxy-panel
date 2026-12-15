@@ -309,6 +309,7 @@ function viewServers() {
       <td style="color:var(--fg2)">${fmtTime(s.last_sync_at)}</td>
       <td class="row">
         ${s.management_mode === 'ssh' ? '' : `<button class="btn sm" onclick="showInstall('${s.id}')">安装命令</button>`}
+        ${s.management_mode === 'ssh' ? '' : `<button class="btn sm" onclick="upgradeAgent('${s.id}')" title="检查并升级该机 agent 到最新版">升级</button>`}
         <button class="btn sm" onclick="testServer('${s.id}')">测试</button>
         <button class="btn sm" onclick="previewServer('${s.id}')">预览</button>
         <button class="btn sm" onclick="diffServer('${s.id}')">差异</button>
@@ -1127,6 +1128,20 @@ window.delServer = async function (id) {
   if (!confirm(`删除服务器「${s?.name}」？`)) return;
   try { await apiDel('/api/servers/' + id); toast('已删除', 'ok'); await loadAll(); render(); }
   catch (e) { toast(e.message, 'err'); }
+};
+
+window.upgradeAgent = async function (id) {
+  const s = state.servers.find(x => x.id === id);
+  const name = s ? s.name : id;
+  if (!confirm('确认升级 ' + name + ' 的 agent 到最新版？\n\nagent 升级后会自动重启（约 10 秒内恢复）。')) return;
+  try {
+    const r = await apiPost('/api/servers/' + id + '/upgrade-agent', {});
+    if (r && r.ok) toast(r.message || 'agent 升级任务已下发');
+    else toast('升级未完成：' + ((r && r.message) || '未知错误'));
+  } catch (e) {
+    toast('升级失败：' + e.message);
+  }
+  loadAll();
 };
 
 window.testServer = async function (id) {
