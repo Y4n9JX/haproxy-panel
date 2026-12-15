@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.9.3';
+const AGENT_VERSION = '1.10.0';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -240,6 +240,20 @@ function detectServiceName() {
 function haproxyVersion() {
   try { return execFileSync('haproxy', ['-v'], { encoding: 'utf8', timeout: 8000 }).split('\n')[0].trim(); }
   catch { return ''; }
+}
+
+/** 检测本机是否安装了 haproxy（用于面板显示与安装引导） */
+function haproxyInstalled() {
+  try { execFileSync('sh', ['-c', 'command -v haproxy >/dev/null 2>&1'], { stdio: 'ignore', timeout: 3000 }); return true; }
+  catch { return false; }
+}
+
+/** haproxy 服务是否存在（已安装但未运行/未建 unit 的情况） */
+function haproxyServiceActive(svc) {
+  try {
+    const out = execFileSync('sh', ['-c', 'systemctl is-active ' + svc + ' 2>/dev/null || true'], { encoding: 'utf8', timeout: 5000 }).trim();
+    return out;
+  } catch { return ''; }
 }
 
 function readConfig(cfgPath) {
@@ -644,6 +658,9 @@ function collectStats() {
     const reasons = serverAbnormalReasons(r);
     const item = {
       name: sv, status: status, bin: bin, bout: bout,
+      // 实际回源地址（haproxy show stat 的 addr 列，形如 1.2.3.4:443）
+      addr: String(r.addr || '').trim(),
+      srv_port: String(r.srv_port || '').trim(),
       check_status: r.check_status || '', check_code: r.check_code || '',
       last_chk: r.last_chk || '', last_chg: r.last_chg || '',
       ereq: numOf(r.ereq), econ: numOf(r.econ), eresp: numOf(r.eresp),
@@ -812,6 +829,32 @@ async function handleTask(task) {
     };
   }
 
+  if (kind === 'ensure_haproxy') {
+    // 同步前的环境准备：确认 haproxy 已安装；没有则安装发行版最新版。
+    // 只安装 haproxy 包本身，不改任何配置文件。
+    const already = haproxyInstalled();
+    if (already) {
+      return {
+        installed: true,
+        newly_installed: false,
+        version: haproxyVersion(),
+        service_state: haproxyServiceActive(detectServiceName()),
+        message: 'haproxy 已安装',
+      };
+    }
+    log('未检测到 haproxy，开始安装…');
+    const r = runCmd('apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy >/dev/null 2>&1 || yum install -y haproxy >/dev/null 2>&1 || dnf install -y haproxy >/dev/null 2>&1 || apk add --no-cache haproxy >/dev/null 2>&1', 600000);
+    const ok = haproxyInstalled();
+    return {
+      installed: ok,
+      newly_installed: ok,
+      version: ok ? haproxyVersion() : '',
+      service_state: ok ? haproxyServiceActive(detectServiceName()) : '',
+      message: ok ? 'haproxy 安装完成' : ('haproxy 安装失败: ' + String(r.output || '').slice(0, 300)),
+      output: String(r.output || '').slice(0, 2000),
+    };
+  }
+
   if (kind === 'probe_status') {
     // Read-only health probe: hostname / haproxy version / config path / syntax check / traffic stats.
     const cfgPath = payload.config_path || detectConfigPath();
@@ -835,6 +878,119 @@ async function handleTask(task) {
   if (kind === 'ping') return { pong: true, ts: new Date().toISOString() };
 
   throw new Error('未知任务类型: ' + kind);
+}
+
+// ---------- 自动更新 ----------
+// agent 定期从 GitHub 检查新版本，发现更高版本则下载替换自身文件并退出，
+// 由 systemd (Restart=on-failure / RestartSec=15) 拉起新版本。
+const AGENT_REPO = process.env.AGENT_REPO || 'Y4n9JX/haproxy-panel';
+const AGENT_PATH = 'agent/haproxy-agent.js';
+const AUTO_UPDATE_ENABLED = String(process.env.HAPROXY_AGENT_AUTO_UPDATE || '1') !== '0';
+const AUTO_UPDATE_INTERVAL_MS = Number(process.env.HAPROXY_AGENT_AUTO_UPDATE_INTERVAL_MS || 30 * 60 * 1000);
+
+function cmpVer(a, b) {
+  const pa = String(a || '').split(/[^0-9]+/).map(x => parseInt(x, 10) || 0);
+  const pb = String(b || '').split(/[^0-9]+/).map(x => parseInt(x, 10) || 0);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+function httpGet(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(e); }
+    const mod = u.protocol === 'https:' ? require('node:https') : require('node:http');
+    const req = mod.request(
+      { hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: 'GET',
+        headers: { 'User-Agent': 'haproxy-agent/' + AGENT_VERSION }, timeout: timeoutMs,
+        agent: u.protocol === 'https:' ? HTTPS_AGENT : HTTP_AGENT },
+      res => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          return httpGet(res.headers.location, timeoutMs).then(resolve, reject);
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error('HTTP ' + res.statusCode));
+        }
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('下载超时')));
+    req.end();
+  });
+}
+
+/** 提取文本中的 AGENT_VERSION */
+function parseVer(text) {
+  const m = String(text || '').match(/AGENT_VERSION\s*=\s*'([^']+)'/);
+  return m ? m[1] : '';
+}
+
+/** 取 GitHub main 分支上 agent 文件的最新 commit sha（避免 raw CDN 缓存旧版本） */
+async function fetchRemoteSha() {
+  try {
+    const txt = await httpGet('https://api.github.com/repos/' + AGENT_REPO + '/commits?path=' + AGENT_PATH + '&per_page=1', 20000);
+    const m = txt.match(/"sha"\s*:\s*"([0-9a-f]{7,40})"/);
+    return m ? m[1] : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+/** 检查远端版本；返回 {ver, content, sha} 或 null */
+async function fetchRemoteAgent() {
+  const urls = [];
+  const sha = await fetchRemoteSha();
+  if (sha) urls.push('https://raw.githubusercontent.com/' + AGENT_REPO + '/' + sha + '/' + AGENT_PATH);
+  urls.push('https://raw.githubusercontent.com/' + AGENT_REPO + '/main/' + AGENT_PATH + '?v=' + Date.now());
+  urls.push('https://cdn.jsdelivr.net/gh/' + AGENT_REPO + '@main/' + AGENT_PATH);
+  for (const u of urls) {
+    try {
+      const txt = await httpGet(u, 30000);
+      const ver = parseVer(txt);
+      if (ver && txt.indexOf('haproxy-agent') !== -1) return { ver, content: txt, sha };
+    } catch (e) { /* 试下一个 */ }
+  }
+  return null;
+}
+
+/**
+ * 执行自更新：若远端版本更高，备份并覆盖自身脚本，然后退出让 systemd 重启。
+ * 返回 true 表示已更新并退出。
+ */
+async function selfUpdate() {
+  if (!AUTO_UPDATE_ENABLED) return false;
+  let remote;
+  try { remote = await fetchRemoteAgent(); }
+  catch (e) { err('自动更新检查失败: ' + e.message); return false; }
+  if (!remote) { log('自动更新：无法获取远端版本，跳过'); return false; }
+  if (cmpVer(remote.ver, AGENT_VERSION) <= 0) {
+    log('自动更新：已是最新版本 (' + AGENT_VERSION + ')');
+    return false;
+  }
+  const selfPath = process.argv[1] || __filename;
+  try {
+    const bak = selfPath + '.bak.' + Date.now();
+    fs.copyFileSync(selfPath, bak);
+    fs.writeFileSync(selfPath + '.new', remote.content, 'utf8');
+    fs.renameSync(selfPath + '.new', selfPath);
+    fs.chmodSync(selfPath, 0o755);
+    log('自动更新：已从 ' + remote.ver + ' 更新（当前 ' + AGENT_VERSION + '），正在重启…');
+    // 退出码 1 让 systemd Restart=on-failure 拉起新版本
+    setTimeout(() => process.exit(1), 500);
+    return true;
+  } catch (e) {
+    err('自动更新失败: ' + e.message);
+    return false;
+  }
 }
 
 // ---------- 主循环 ----------
@@ -878,9 +1034,21 @@ async function main() {
     }
   }
 
+  // 启动后延迟一会儿再做第一次版本检查，避免与注册抢网络
+  if (AUTO_UPDATE_ENABLED) {
+    setTimeout(() => { selfUpdate().catch(e => err('自动更新异常: ' + e.message)); }, 30000).unref();
+  }
+
   let tick = 0;
+  let lastUpdateCheck = Date.now();
   while (running) {
     try {
+      // 周期自更新检查
+      if (AUTO_UPDATE_ENABLED && Date.now() - lastUpdateCheck > AUTO_UPDATE_INTERVAL_MS) {
+        lastUpdateCheck = Date.now();
+        const updated = await selfUpdate();
+        if (updated) break;
+      }
       const tasks = await request('POST', '/api/probe/poll', { probe_key: probeKey });
       const list = Array.isArray(tasks) ? tasks : (tasks && tasks.tasks) || [];
       for (const t of list) {

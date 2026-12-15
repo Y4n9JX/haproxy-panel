@@ -1285,8 +1285,11 @@ window.showTraffic = async function (id) {
       const reasonText = reasons.length ? ' <span class="hint">' + esc(reasons.join(' / ')) + '</span>' : '';
       const errCount = Number(sv.errors || 0);
       const errText = errCount > 0 ? ' <span class="hint" title="haproxy 开机以来的累计错误数，仅供参考">累计错误 ' + errCount + '</span>' : '';
+      const addr = sv.addr || '';
+      const addrText = addr ? addr : (sv.srv_port ? ':' + sv.srv_port : '-');
       return `<tr>
         <td class="mono">${esc(sv.name)}${abnTag}</td>
+        <td class="mono" title="${esc(addrText)}">${esc(addrText)}</td>
         <td><span class="tag ${cls}">${esc(stText)}</span></td>
         <td class="mono">${esc(sv.check_status || '-')}</td>
         <td class="mono">${esc(sv.last_chk || '-')}</td>
@@ -1299,14 +1302,14 @@ window.showTraffic = async function (id) {
     const abn = (b.abnormal || []);
     const beAbnTag = b.backend_abnormal ? ' <span class="tag err" title="该后端整体被停用(MAINT/DOWN/NOLB)">后端停用</span>' : '';
     const abnRows = abn.length
-      ? '<tr><td colspan="8" style="background:var(--bg2);color:var(--err)">异常后端：' +
+      ? '<tr><td colspan="9" style="background:var(--bg2);color:var(--err)">异常后端：' +
           esc(abn.map(a => a.name + '(' + (a.reasons || []).join(',') + ')').join('  ')) + '</td></tr>'
       : '';
     const updown = Number(b.srv_up || 0) + '/' + Number(b.srv_total || 0);
-    return `<tr><td colspan="8" style="background:var(--bg2);padding-top:10px">
+    return `<tr><td colspan="9" style="background:var(--bg2);padding-top:10px">
         <b class="mono">${esc(b.name)}</b>${abnBadge(b)}${beAbnTag} <span class="hint">UP ${updown} / 入 ${fmtBytes(b.bin)} / 出 ${fmtBytes(b.bout)} / 会话 ${Number(b.stot || 0)}</span>
       </td></tr>
-      ${servers || '<tr><td colspan="8" class="hint">（无后端服务器明细）</td></tr>'}
+      ${servers || '<tr><td colspan="9" class="hint">（无后端服务器明细）</td></tr>'}
       ${abnRows}`;
   }).join('');
 
@@ -1337,8 +1340,8 @@ window.showTraffic = async function (id) {
     </div>
     <div class="hint" style="margin-bottom:8px">数据时间：${esc(fmtTime(d.current_at))} · 入口：${esc((cur && cur.frontend_name) || '-')}</div>
     <div class="panel"><h3>后端服务器明细</h3>
-      <table><thead><tr><th>后端服务器</th><th>状态</th><th>检查</th><th>上次检查</th><th>入站</th><th>出站</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
-      <tbody>${beRows || '<tr><td colspan="8" class="hint">暂无数据</td></tr>'}</tbody></table>
+      <table><thead><tr><th>后端服务器</th><th>转发到</th><th>状态</th><th>检查</th><th>上次检查</th><th>入站</th><th>出站</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
+      <tbody>${beRows || '<tr><td colspan="9" class="hint">暂无数据</td></tr>'}</tbody></table>
     </div>
     <div class="panel"><h3>每日流量</h3>
       <table><thead><tr><th>日期</th><th>入站</th><th>出站</th><th>后端入</th><th>后端出</th><th>UP/总</th></tr></thead>

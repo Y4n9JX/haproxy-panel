@@ -195,6 +195,27 @@ async function probeCheckRemote(serverId) {
   const rendered = renderConfig(group, server);
   const local = rendered.content;
 
+  // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）
+  let ensureMsg = '';
+  if (opts.ensureHaproxy !== false) {
+    try {
+      const t = probe.createTask(server.id, 'ensure_haproxy', {});
+      const d = await probe.waitTask(t.id, 10 * 60 * 1000);
+      if (d && d.status === 'ok' && d.result) {
+        ensureMsg = d.result.message || '';
+        if (d.result.newly_installed) ensureMsg = '已自动安装 haproxy: ' + ensureMsg;
+      } else if (d && d.status === 'error') {
+        ensureMsg = 'haproxy 环境检查失败: ' + (d.error || '');
+      }
+    } catch (e) {
+      ensureMsg = 'haproxy 环境检查异常: ' + e.message;
+    }
+    if (ensureMsg) logSync({
+      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
+      action: 'ensure-haproxy', status: 'ok', message: ensureMsg, changes: {},
+    });
+  }
+
   const rr = await probeReadConfig(server);
   const remote = typeof rr.content === 'string' ? rr.content : (server.last_config || '');
   const diff = diffSummary(remote || '', local);
@@ -266,13 +287,14 @@ async function probeSyncServer(server, group, opts = {}) {
   logSync({
     serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
     action: 'sync', status: 'ok',
-    message: `已同步（新增 ${diff.added.length}/删除 ${diff.removed.length} 行）${reloadMsg}`,
+    message: `已同步（新增 ${diff.added.length}/删除 ${diff.removed.length} 行）${reloadMsg}${ensureMsg ? ' | ' + ensureMsg : ''}`,
     changes: diff,
   });
   return {
     ok: true, diff,
     backupPath: res.backup_path || '',
     reloadMsg,
+    ensureMsg,
     localContent: local,
     remoteContent: remote,
     syntaxOutput: res.syntax_output || '',
@@ -310,6 +332,25 @@ async function syncServer(serverId, opts = {}) {
   const rendered = renderConfig(group, server);
   const local = rendered.content;
   const dryRun = !!opts.dryRun;
+
+  // 同步前确保目标机已安装 haproxy（没有则安装发行版最新版）
+  let ensureMsg = '';
+  if (opts.ensureHaproxy !== false) {
+    const chk = await ssh.sshExec(server, 'command -v haproxy >/dev/null 2>&1 && echo YES || echo NO');
+    const has = /YES/.test(chk.stdout || '');
+    if (!has) {
+      const inst = await ssh.sshExec(server,
+        'apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy >/dev/null 2>&1 || yum install -y haproxy >/dev/null 2>&1 || dnf install -y haproxy >/dev/null 2>&1 || apk add --no-cache haproxy >/dev/null 2>&1; command -v haproxy >/dev/null 2>&1 && echo INSTALLED || echo FAILED',
+        { timeout: 600000 });
+      ensureMsg = /INSTALLED/.test(inst.stdout || '') ? '已自动安装 haproxy' : 'haproxy 安装失败';
+    } else {
+      ensureMsg = 'haproxy 已安装';
+    }
+    logSync({
+      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
+      action: 'ensure-haproxy', status: 'ok', message: ensureMsg, changes: {},
+    });
+  }
 
   const remote = await ssh.sshReadFile(server, server.config_path);
   const diff = diffSummary(remote || '', local);
@@ -377,11 +418,11 @@ async function syncServer(serverId, opts = {}) {
   logSync({
     serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
     action: 'sync', status: 'ok',
-    message: `已同步（新增 ${diff.added.length}/删除 ${diff.removed.length} 行）${reloadMsg}`,
+    message: `已同步（新增 ${diff.added.length}/删除 ${diff.removed.length} 行）${reloadMsg}${ensureMsg ? ' | ' + ensureMsg : ''}`,
     changes: diff,
   });
 
-  return { ok: true, diff, backupPath, reloadMsg, localContent: local };
+  return { ok: true, diff, backupPath, reloadMsg, localContent: local, ensureMsg };
 }
 
 /** 批量同步一组内的所有服务器 */

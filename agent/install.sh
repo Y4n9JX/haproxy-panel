@@ -18,6 +18,8 @@
 #   --config-path <p> 指定 haproxy 配置文件路径（默认自动探测）
 #   --service-name <n> reload 时的 haproxy 服务名，默认由 Agent 自动探测
 #   --force           覆盖已安装版本
+#   --install-haproxy  强制安装 haproxy（默认：未检测到时询问是否安装）
+#   --skip-haproxy     跳过 haproxy 安装引导
 #
 # 说明：
 #   - 只安装探针本体与 systemd unit，不修改 haproxy 配置；
@@ -40,6 +42,8 @@ SERVICE_NAME="haproxy-panel-agent"
 HAPROXY_SERVICE=""
 CONFIG_PATH=""
 FORCE=0
+# haproxy 安装策略：auto（未安装时询问）/ yes / no
+HAPROXY_INSTALL="auto"
 AGENT_REPO="Y4n9JX/haproxy-panel"
 AGENT_PATH="agent/haproxy-agent.js"
 # raw.githubusercontent 对 main 分支有 CDN 缓存，可能返回旧版本。
@@ -57,6 +61,8 @@ while [ $# -gt 0 ]; do
     --config-path) CONFIG_PATH="${2:-}"; shift 2 ;;
     --service-name) HAPROXY_SERVICE="${2:-}"; shift 2 ;;
     --force) FORCE=1; shift ;;
+    --install-haproxy) HAPROXY_INSTALL="yes"; shift ;;
+    --skip-haproxy) HAPROXY_INSTALL="no"; shift ;;
     -h|--help)
       grep -E '^#' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
@@ -78,6 +84,64 @@ if [ -n "$INSTALL_TOKEN" ] && [ -n "$GROUP_TOKEN" ]; then
 fi
 
 log() { echo "[install] $*"; }
+
+# ---- 检测 haproxy 是否已安装 ----
+HAPROXY_BIN="$(command -v haproxy 2>/dev/null || true)"
+HAPROXY_INSTALLED=0
+if [ -n "$HAPROXY_BIN" ]; then
+  HAPROXY_INSTALLED=1
+  log "已检测到 haproxy: $("$HAPROXY_BIN" -v 2>/dev/null | head -n1)"
+else
+  log "未检测到 haproxy"
+fi
+
+install_haproxy() {
+  echo "[install] 正在安装 haproxy…"
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -y >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy >/dev/null 2>&1 || {
+      echo "[install] haproxy 安装失败，请手动安装后重试" >&2; return 1; }
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y haproxy >/dev/null 2>&1 || {
+      echo "[install] haproxy 安装失败" >&2; return 1; }
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y haproxy >/dev/null 2>&1 || {
+      echo "[install] haproxy 安装失败" >&2; return 1; }
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache haproxy >/dev/null 2>&1 || {
+      echo "[install] haproxy 安装失败" >&2; return 1; }
+  else
+    echo "[install] 无法自动安装 haproxy，请手动安装" >&2
+    return 1
+  fi
+  log "haproxy 安装完成: $(haproxy -v 2>/dev/null | head -n1)"
+}
+
+if [ "$HAPROXY_INSTALLED" -eq 0 ]; then
+  DO_INSTALL=0
+  case "$HAPROXY_INSTALL" in
+    yes) DO_INSTALL=1 ;;
+    no)  DO_INSTALL=0 ;;
+    *)
+      # 自动询问：优先交互式提问；无 TTY（curl | bash 自动化场景）时默认不安装，
+      # 但打印明确指引，用户可用 --install-haproxy 重跑。
+      if [ -t 0 ]; then
+        printf "[install] 本机未安装 haproxy，现在安装吗？[y/N] "
+        read -r ans || ans=""
+        case "$ans" in
+          y|Y|yes|YES) DO_INSTALL=1 ;;
+        esac
+      fi
+      ;;
+  esac
+  if [ "$DO_INSTALL" -eq 1 ]; then
+    install_haproxy || echo "[install] haproxy 安装失败，agent 仍会安装（无 haproxy 时只能上报状态）" >&2
+    HAPROXY_INSTALLED=1
+  else
+    echo "[install] 跳过 haproxy 安装。稍后可执行以下命令安装并重装 agent：" >&2
+    echo "        curl -fsSL $0 | bash -s -- --install-haproxy --panel $PANEL_URL" >&2
+  fi
+fi
 
 # ---- 依赖检查 ----
 if ! command -v node >/dev/null 2>&1; then
