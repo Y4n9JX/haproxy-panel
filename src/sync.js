@@ -188,7 +188,7 @@ async function probeTestServer(server, timeoutMs) {
 /**
  * 探针通道的差异检查：拉取当前配置 + 语法校验。
  */
-async function probeCheckRemote(serverId) {
+async function probeCheckRemote(serverId, opts = {}) {
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
   if (!server) throw new Error('server not found');
   const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(server.group_id);
@@ -303,10 +303,10 @@ async function probeSyncServer(server, group, opts = {}) {
 }
 
 /** 检查远端当前配置（拉取 + 语法校验） */
-async function checkRemote(serverId) {
+async function checkRemote(serverId, opts = {}) {
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
   if (!server) throw new Error('server not found');
-  if (modeOf(server) === 'probe') return probeCheckRemote(serverId);
+  if (modeOf(server) === 'probe') return probeCheckRemote(serverId, opts);
   const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(server.group_id);
   const rendered = renderConfig(group, server);
   const remote = await ssh.sshReadFile(server, server.config_path);
