@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HAProxy Panel</title>
-<link rel="stylesheet" href="/style.css?v=1797039127136">
+<link rel="stylesheet" href="/style.css?v=1797437038300">
 </head>
 <body>
 <header class="topbar" id="topbar">
@@ -14,6 +14,10 @@
     <button class="tab" data-view="groups">分组</button>
     <button class="tab" data-view="servers">服务器</button>
     <button class="tab" data-view="logs">同步日志</button>
+    <button class="tab" data-view="templates">配置模板</button>
+    <button class="tab" data-view="traffic">流量统计</button>
+    <button class="tab" data-view="alerts">告警</button>
+    <button class="tab" data-view="audit">审计日志</button>
   </nav>
   <div class="actions">
     <button id="btn-sync-all" class="btn primary">全部同步</button>
@@ -33,6 +37,7 @@
 
 <div id="modal-root"></div>
 <div id="toast-root"></div>
-<script src="/app.js?v=1797039127136"></script>
+<script src="/features.js?v=1797437083192"></script>
+<script src="/app.js?v=1797437038300"></script>
 </body>
 </html>

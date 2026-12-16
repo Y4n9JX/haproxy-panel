@@ -35,6 +35,10 @@ ADMIN_PASSWORD=<随机生成的强密码>
 | `PUBLIC_PANEL_URL` | `http://<host>:<port>` | 对外地址，生成 Agent 安装命令时使用 |
 | `DATA_DIR` | `./data` | SQLite 数据目录 |
 | `SESSION_HOURS` | `12` | 登录会话有效期（小时） |
+| `SCHEDULER_TICK_MS` | `60000` | 调度器 tick 间隔（毫秒），默认 1 分钟 |
+| `HEALTH_DOWN_STREAK` | `2` | 后端连续异常多少次才判定为异常（去抖） |
+| `HEALTH_UP_STREAK` | `2` | 后端连续正常多少次才判定为恢复 |
+| `ALERT_OFFLINE_MINUTES` | `10` | 探针离线告警默认阈值（分钟） |
 
 ---
 
@@ -49,6 +53,9 @@ src/
   inspect.js   只读巡检（SSH 模式）
   ssh.js       SSH 连接封装
   template.js  分组模板
+  scheduler.js 调度器（分组自动同步 / 健康去抖 / 告警巡检）
+  versions.js  配置版本历史 + 独立模板 CRUD
+  alert.js     告警设置、Webhook 推送、冷却去重
   log.js       审计日志
   seed.js      初始管理员
 public/        前端页面（原生 JS，无框架）
@@ -144,6 +151,19 @@ backend be_tls_443_fallback
 | POST | `/api/groups/:id/sync` | 同步整个分组 |
 | POST | `/api/sync-all` | 全量同步 |
 | POST | `/api/servers/inspect` | 只读巡检（SSH 模式） |
+| GET | `/api/servers/:id/health` | 后端健康去抖状态（瞬时值 + 确认值） |
+| POST | `/api/servers/batch` | 批量操作：移动分组 / 启停 / 同步 / 升级 Agent / 重命名 / 删除 |
+| GET | `/api/servers/:id/versions` | 该服务器配置版本历史列表 |
+| GET | `/api/versions/:vid` | 查看某个配置版本 |
+| GET | `/api/servers/:id/versions/:vid/diff` | 版本与当前配置的差异对比 |
+| POST | `/api/servers/:id/versions/:vid/rollback` | 一键回滚到指定版本 |
+| DELETE | `/api/versions/:vid` | 删除配置版本 |
+| GET/POST/PUT/DELETE | `/api/templates[/:id]` | 独立模板 CRUD（分组可引用） |
+| GET/PUT | `/api/alerts/settings` | 告警设置（开关 / webhook / 阈值 / 冷却） |
+| GET/DELETE | `/api/alerts` | 告警记录 |
+| POST | `/api/alerts/test` | 发送测试告警 |
+| GET/DELETE | `/api/audit` | 审计日志（`{total, items}`） |
+| GET | `/api/daily-stats?group_id=&days=` | 每日流量汇总 |
 
 ---
 
@@ -188,6 +208,77 @@ node tests/test-e2e.js
 | 版本强制检测 | 重跑安装命令时，若本地 Agent 缺少 `ensure_haproxy` 特性会自动强制下载新版 |
 
 > 旧版 Agent（1.9.x）不认识 `upgrade` / `ensure_haproxy` 任务，需重新执行安装命令升级。
+
+---
+
+## 新特性（1.12.x）
+
+### 分组自动同步（不再是死开关）
+
+分组上新增「自动同步」开关与「同步间隔（分钟）」：
+
+- 面板调度器每 60 秒 tick 一次（`SCHEDULER_TICK_MS` 可调）
+- 到达间隔的分组会被自动同步一次，各组之间**随机错峰**，避免同时打满
+- 同步使用「跳过无变化」模式，未变更的服务器不会被写入
+- 某台失败时分组整体记为 `partial`，并触发告警
+
+### 告警（Webhook）
+
+「告警」页可配置一个 Webhook 地址（钉钉 / 飞书 / Telegram / 自建均可），触发场景：
+
+| 类型 | 级别 | 触发条件 |
+| --- | --- | --- |
+| `probe_offline` | critical | 探针超过阈值（默认 10 分钟）无心跳 |
+| `backend_down` | warning | 后端连续 N 个采集周期异常（去抖后） |
+| `sync_fail` | warning | 同步失败 / 分组自动同步部分失败 |
+
+- 同类型告警有**冷却时间**（默认 45 分钟），冷却期内不重复推送
+- 未配置 webhook 时不会发送，只在面板内记录
+
+### 配置版本历史 / 差异对比 / 一键回滚
+
+- 每次同步成功都会自动存一份配置版本
+- 「历史版本」可查看任意版本内容、与当前配置做真 diff（基于 LCS，行级增删）
+- 支持一键回滚到历史版本（回滚同样走 diff + 备份 + `haproxy -c` 校验流程）
+
+### 独立模板
+
+- 模板从分组里抽离为独立实体，多个分组可共用同一套模板
+- 分组通过 `template_id` 引用模板，并可用分组变量覆盖渲染
+
+### 审计日志
+
+- 登录 / 登出 / 改密 / 服务器增删改 / 分组增删改 / 模板增删改 / 同步动作全部留痕
+- 记录操作者、动作、目标对象、IP、时间
+
+### 批量操作
+
+服务器列表支持复选框全选，批量：移动分组、启用/停用、同步、升级 Agent、重命名、删除。
+
+### 后端健康去抖
+
+- `srv_down` 是 `haproxy show stat` 的瞬时快照，偶发抖动会误报
+- 现在连续 N 个采集周期异常才标记为「异常」，连续 N 个正常才恢复
+- 面板同时展示瞬时值与确认值，未达阈值的显示为「待确认」
+
+### 每日流量汇总
+
+- 明细仍保留最近 2000 条，另新增按天汇总表
+- 「流量统计」页展示每日流量卡片、趋势折线与分组条形图
+
+### Agent 管理命令 `hap`
+
+被管机上安装 Agent 后，会得到 `/usr/local/bin/hap` 命令：
+
+```bash
+hap status      # 查看 Agent 版本、运行状态、haproxy 状态
+hap update      # 手动更新 Agent（GitHub sha -> main -> jsDelivr 三级兜底，自动备份并重启）
+hap uninstall   # 卸载 Agent（删 systemd unit 与 Agent 目录，不动 haproxy.cfg、不停 haproxy）
+hap version
+hap help
+```
+
+> `hap uninstall` 只移除 Agent 自身，**不会**删除或修改 `haproxy.cfg`，**不会**停止 `haproxy.service`。
 
 ---
 

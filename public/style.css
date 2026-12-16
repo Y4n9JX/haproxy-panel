@@ -171,3 +171,16 @@ td.num .sub{display:block;font-size:11px;color:var(--muted)}
 .grp-ops{margin-left:auto;display:flex;gap:6px}
 .grp-closed tr:not(.grp-head){display:none}
 .grp-head td .btn{pointer-events:auto}
+
+/* ===== 批量操作栏 / 流量条 / 选择框 ===== */
+.batchbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;margin-bottom:12px;border-color:rgba(56,132,255,.35)}
+.batchbar b{font-size:13px}
+.batchbar select{padding:4px 8px;border:1px solid var(--line);border-radius:5px;background:var(--bg);color:var(--fg);font-size:12.5px}
+.sel-box{width:15px;height:15px;cursor:pointer;accent-color:var(--acc)}
+.bar{background:var(--bg3);border-radius:4px;height:10px;width:100%;min-width:80px;overflow:hidden;border:1px solid var(--line)}
+.bar-fill{height:100%;background:linear-gradient(90deg,var(--acc),#7fb4ff);border-radius:4px 0 0 4px}
+/* 健康去抖：瞬时异常但未确认 */
+.tag.pending{background:rgba(240,180,41,.10);color:var(--warn);border-color:rgba(240,180,41,.28)}
+.lvl-error{color:var(--err)}
+.lvl-warning{color:var(--warn)}
+.lvl-info{color:var(--fg2)}

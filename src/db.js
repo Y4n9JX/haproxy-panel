@@ -151,6 +151,94 @@ CREATE INDEX IF NOT EXISTS idx_group_installs_group ON group_installs(group_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON probe_tasks(server_id, status);
 CREATE INDEX IF NOT EXISTS idx_logs_created ON sync_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+-- ---------- 审计日志 ----------
+CREATE TABLE IF NOT EXISTS audit_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id     TEXT,
+  username    TEXT DEFAULT '',
+  action      TEXT NOT NULL,
+  target_type TEXT DEFAULT '',
+  target_id   TEXT DEFAULT '',
+  target_name TEXT DEFAULT '',
+  detail      TEXT DEFAULT '',
+  ip          TEXT DEFAULT '',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
+
+-- ---------- 配置版本历史 ----------
+CREATE TABLE IF NOT EXISTS config_versions (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id   TEXT NOT NULL,
+  server_name TEXT DEFAULT '',
+  group_id    TEXT DEFAULT '',
+  content     TEXT NOT NULL DEFAULT '',
+  source      TEXT NOT NULL DEFAULT 'sync',
+  message     TEXT DEFAULT '',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cfver_server ON config_versions(server_id, id DESC);
+
+-- ---------- 独立配置模板（可被多个分组引用） ----------
+CREATE TABLE IF NOT EXISTS templates (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL UNIQUE,
+  description TEXT DEFAULT '',
+  content     TEXT DEFAULT '',
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+-- ---------- 全局设置（告警等） ----------
+CREATE TABLE IF NOT EXISTS settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT DEFAULT '',
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS alert_events (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  type        TEXT NOT NULL,
+  level       TEXT NOT NULL DEFAULT 'warning',
+  server_id   TEXT DEFAULT '',
+  server_name TEXT DEFAULT '',
+  group_id    TEXT DEFAULT '',
+  message     TEXT NOT NULL DEFAULT '',
+  detail      TEXT DEFAULT '',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_created ON alert_events(created_at DESC);
+
+-- ---------- 后端健康去抖状态 ----------
+CREATE TABLE IF NOT EXISTS health_state (
+  server_id       TEXT PRIMARY KEY,
+  down_streak     INTEGER DEFAULT 0,
+  up_streak       INTEGER DEFAULT 0,
+  debounced_down  INTEGER DEFAULT 0,
+  debounced_up    INTEGER DEFAULT 0,
+  last_down_count INTEGER DEFAULT 0,
+  updated_at      TEXT
+);
+
+-- ---------- 按天汇总的流量统计 ----------
+CREATE TABLE IF NOT EXISTS daily_stats (
+  server_id    TEXT NOT NULL,
+  day          TEXT NOT NULL,
+  group_id     TEXT DEFAULT '',
+  in_bytes     INTEGER DEFAULT 0,
+  out_bytes    INTEGER DEFAULT 0,
+  be_in_bytes  INTEGER DEFAULT 0,
+  be_out_bytes INTEGER DEFAULT 0,
+  sessions     INTEGER DEFAULT 0,
+  srv_up       INTEGER DEFAULT 0,
+  srv_down     INTEGER DEFAULT 0,
+  srv_total    INTEGER DEFAULT 0,
+  samples      INTEGER DEFAULT 0,
+  updated_at   TEXT,
+  PRIMARY KEY (server_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_group ON daily_stats(group_id, day DESC);
 `);
 
 // ---------- migrations (老库平滑升级) ----------
@@ -172,6 +260,7 @@ ensureColumn('servers', 'machine_id', "TEXT DEFAULT ''");
 ensureColumn('servers', 'auto_managed', 'INTEGER DEFAULT 0');
 ensureColumn('servers', 'stats_json', "TEXT DEFAULT ''");
 ensureColumn('servers', 'stats_at', 'TEXT');
+ensureColumn('groups', 'template_id', "TEXT DEFAULT ''");
 
 // 索引必须在补列之后创建，否则老库会因缺列而启动失败
 db.exec('CREATE INDEX IF NOT EXISTS idx_probe_key ON servers(probe_key)');
@@ -357,9 +446,43 @@ function publicUser(u) {
   return { id: u.id, username: u.username, role: u.role };
 }
 
+
+// ---------- settings（键值配置） ----------
+function getSetting(key, fallback = '') {
+  const r = db.prepare('SELECT value FROM settings WHERE key = ?').get(String(key));
+  return r ? String(r.value ?? '') : fallback;
+}
+function setSetting(key, value) {
+  db.prepare(`INSERT INTO settings (key,value,updated_at) VALUES (?,?,?)
+              ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`)
+    .run(String(key), value == null ? '' : String(value), now());
+}
+function listSettings() {
+  const out = {};
+  for (const r of db.prepare('SELECT key,value FROM settings').all()) out[r.key] = String(r.value ?? '');
+  return out;
+}
+
+// ---------- 审计日志 ----------
+function logAudit({ userId, username, action, targetType, targetId, targetName, detail, ip }) {
+  db.prepare(`INSERT INTO audit_log (user_id,username,action,target_type,target_id,target_name,detail,ip,created_at)
+              VALUES (?,?,?,?,?,?,?,?,?)`)
+    .run(userId || null, username || '', action || '', targetType || '', targetId || '',
+      targetName || '', detail == null ? '' : (typeof detail === 'string' ? detail : JSON.stringify(detail)),
+      ip || '', now());
+}
+function listAudit(limit = 200, offset = 0) {
+  const lim = Math.min(Number(limit) || 200, 1000);
+  const off = Math.max(Number(offset) || 0, 0);
+  const rows = db.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT ? OFFSET ?').all(lim, off);
+  const total = db.prepare('SELECT COUNT(*) c FROM audit_log').get().c;
+  return { total, items: rows };
+}
+
 module.exports = {
   db, uid, now, rowToGroup, rowToServer, isProbeOnline, OFFLINE_AFTER_MS, encryptSecret, decryptSecret, parseJson, DATA_DIR,
   hashPassword, verifyPassword, createUser, getUser, getUserByName, listUsers,
   setUserPassword, deleteUser, countAdmins, createSession, getSessionUser, deleteSession,
   purgeSessions, publicUser,
+  getSetting, setSetting, listSettings, logAudit, listAudit,
 };

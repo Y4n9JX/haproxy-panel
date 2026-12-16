@@ -56,6 +56,7 @@ function normalizeStats(stats) {
 const crypto = require('node:crypto');
 const { db, uid, now, parseJson } = require('./db');
 const { logSync } = require('./log');
+const scheduler = require('./scheduler');
 
 const TASK_TIMEOUT_MS = Number(process.env.PROBE_TASK_TIMEOUT_MS || 5 * 60 * 1000);
 const INSTALL_TOKEN_TTL_MINUTES = 120;
@@ -314,6 +315,10 @@ function saveStats(serverId, stats) {
   const total = num(stats.srv_total);
   db.prepare('INSERT INTO server_stats (server_id, group_id, ts, in_bytes, out_bytes, be_in_bytes, be_out_bytes, sessions, current_sess, srv_up, srv_down, srv_total) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(serverId, srv.group_id, ts, inb, outb, beIn, beOut, sessions, cur, up, down, total);
+  // 后端健康去抖：连续 N 个周期异常才判定异常，避免瞬时抖动误报
+  try { scheduler.updateHealth(serverId, up, down, total); } catch (e) { /* 忽略 */ }
+  // 按天汇总（长期保留，供"每日流量"趋势使用）
+  try { updateDailyStats(serverId, srv.group_id, ts, inb, outb, beIn, beOut, sessions, up, down, total); } catch (e) { /* 忽略 */ }
   db.prepare('DELETE FROM server_stats WHERE server_id = ? AND id NOT IN (SELECT id FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000)').run(serverId, serverId);
   return { ts, in_bytes: inb, out_bytes: outb, backend_in_bytes: beIn, backend_out_bytes: beOut };
 }
@@ -321,6 +326,47 @@ function saveStats(serverId, stats) {
 function num(v) {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 按天汇总流量，写入 daily_stats。
+ *
+ * server_stats 里存的是 haproxy 累计计数，所以当天流量 = 当天最新值 − 当天基准值。
+ * 基准值取当天零点之前的最后一条快照；没有则从 0 开始。
+ * haproxy 重启导致计数归零时差分为负，钳制为 0。
+ */
+function updateDailyStats(serverId, groupId, ts, inb, outb, beIn, beOut, sessions, up, down, total) {
+  const day = localDate(ts);
+  if (!day) return;
+  const prev = db.prepare('SELECT * FROM daily_stats WHERE server_id = ? AND day = ?').get(serverId, day);
+  if (!prev) {
+    // 当天第一条：找当天零点之前的最后一条快照作为基准
+    const before = db.prepare('SELECT * FROM server_stats WHERE server_id = ? AND ts < ? ORDER BY id DESC LIMIT 1').get(serverId, day + 'T00:00:00.000Z');
+    const base = before || { in_bytes: 0, out_bytes: 0, be_in_bytes: 0, be_out_bytes: 0, sessions: 0 };
+    const diff = (a, b) => Math.max(0, Number(a || 0) - Number(b || 0));
+    db.prepare(`INSERT INTO daily_stats (server_id,day,group_id,in_bytes,out_bytes,be_in_bytes,be_out_bytes,sessions,srv_up,srv_down,srv_total,samples,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?)
+                ON CONFLICT(server_id,day) DO UPDATE SET
+                  in_bytes=excluded.in_bytes, out_bytes=excluded.out_bytes,
+                  be_in_bytes=excluded.be_in_bytes, be_out_bytes=excluded.be_out_bytes,
+                  sessions=excluded.sessions, srv_up=excluded.srv_up, srv_down=excluded.srv_down,
+                  srv_total=excluded.srv_total, samples=daily_stats.samples+1, updated_at=excluded.updated_at`)
+      .run(serverId, day, groupId || '',
+        diff(inb, base.in_bytes), diff(outb, base.out_bytes),
+        diff(beIn, base.be_in_bytes), diff(beOut, base.be_out_bytes),
+        diff(sessions, base.sessions),
+        up, down, total, now());
+  } else {
+    // 当天已有记录：累计当日新增量
+    db.prepare(`UPDATE daily_stats SET in_bytes = in_bytes + ?, out_bytes = out_bytes + ?,
+                  be_in_bytes = be_in_bytes + ?, be_out_bytes = be_out_bytes + ?, sessions = sessions + ?,
+                  srv_up = ?, srv_down = ?, srv_total = ?, samples = samples + 1, updated_at = ?
+                  WHERE server_id = ? AND day = ?`)
+      .run(Math.max(0, inb - Number(prev.in_bytes || 0)), Math.max(0, outb - Number(prev.out_bytes || 0)),
+        Math.max(0, beIn - Number(prev.be_in_bytes || 0)), Math.max(0, beOut - Number(prev.be_out_bytes || 0)),
+        Math.max(0, sessions - Number(prev.sessions || 0)),
+        up, down, total, now(), serverId, day);
+  }
 }
 
 /** 时区偏移（分钟），用于按天聚合 */

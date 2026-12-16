@@ -25,7 +25,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.10.2';
+const AGENT_VERSION = '1.11.0';
+const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -971,6 +972,32 @@ async function fetchRemoteAgent() {
   return null;
 }
 
+/** 顺带更新 hap 管理命令（/usr/local/bin/hap 的实现） */
+async function refreshHapWrapper() {
+  try {
+    const urls = [];
+    const sha = await fetchRemoteSha();
+    if (sha) urls.push('https://raw.githubusercontent.com/' + AGENT_REPO + '/' + sha + '/' + HAP_PATH);
+    urls.push('https://raw.githubusercontent.com/' + AGENT_REPO + '/main/' + HAP_PATH + '?v=' + Date.now());
+    urls.push('https://cdn.jsdelivr.net/gh/' + AGENT_REPO + '@main/' + HAP_PATH);
+    for (const u of urls) {
+      try {
+        const txt = await httpGet(u, 30000);
+        if (txt.indexOf('hap-cli') === -1) continue;
+        const dir = path.dirname(process.argv[1] || __filename);
+        fs.writeFileSync(path.join(dir, 'hap.js'), txt, 'utf8');
+        fs.chmodSync(path.join(dir, 'hap.js'), 0o755);
+        const wrapper = '#!/bin/sh\n# HAProxy Panel Agent 管理命令\nexec /usr/bin/env node ' + path.join(dir, 'hap.js') + ' "$@"\n';
+        fs.writeFileSync('/usr/local/bin/hap', wrapper, { mode: 0o755 });
+        fs.chmodSync('/usr/local/bin/hap', 0o755);
+        log('已同步更新 hap 管理命令');
+        return true;
+      } catch (e) { /* 试下一个 */ }
+    }
+  } catch (e) { /* 忽略，不影响 agent 自身更新 */ }
+  return false;
+}
+
 /**
  * 执行自更新：若远端版本更高，备份并覆盖自身脚本，然后退出让 systemd 重启。
  * 返回 true 表示已更新并退出。
@@ -992,6 +1019,7 @@ async function selfUpdate() {
     fs.writeFileSync(selfPath + '.new', remote.content, 'utf8');
     fs.renameSync(selfPath + '.new', selfPath);
     fs.chmodSync(selfPath, 0o755);
+    await refreshHapWrapper();
     log('自动更新：已从 ' + remote.ver + ' 更新（当前 ' + AGENT_VERSION + '），正在重启…');
     // 退出码 1 让 systemd Restart=on-failure 拉起新版本
     setTimeout(() => process.exit(1), 3000);

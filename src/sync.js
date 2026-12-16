@@ -1,5 +1,6 @@
 const { render } = require('./template');
 const { db, now, uid, parseJson } = require('./db');
+const versions = require('./versions');
 const ssh = require('./ssh');
 const probe = require('./probe');
 
@@ -39,7 +40,8 @@ function buildContext(group, server) {
 
 /** 渲染某服务器的配置 */
 function renderConfig(group, server) {
-  const template = group?.template || '';
+  // 分组可引用独立模板（templates 表），优先于内嵌的 template 文本
+  const template = versions.resolveGroupTemplate(group);
   const { ctx, vars } = buildContext(group, server);
   const body = render(template, ctx);
   const extra = server.extra_config || '';
@@ -54,14 +56,58 @@ function normalize(s) {
   return (s || '').replace(/\r\n/g, '\n').replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/**
+ * 真实行级 diff（LCS），顺序敏感。
+ * 返回结构向后兼容旧字段 added/removed/changed，并新增计数与 hunk 明细。
+ */
 function diffSummary(oldText, newText) {
   const a = normalize(oldText).split('\n');
   const b = normalize(newText).split('\n');
-  const setA = new Set(a);
-  const setB = new Set(b);
-  const added = b.filter(l => l.trim() && !setA.has(l));
-  const removed = a.filter(l => l.trim() && !setB.has(l));
-  return { added, removed, changed: added.length > 0 || removed.length > 0 };
+  const n = a.length, m = b.length;
+
+  // LCS 表（配置通常几百行，O(n*m) 完全够用）
+  const dp = [];
+  for (let i = 0; i <= n; i++) dp.push(new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+
+  const added = [];
+  const removed = [];
+  const hunks = [];
+  let i = 0, j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) { i++; j++; continue; }
+    // 收集一段连续变更
+    const hunk = { start: i + 1, removed: [], added: [] };
+    while (i < n || j < m) {
+      if (i < n && j < m && a[i] === b[j]) break;
+      if (j < m && (i >= n || dp[i][j + 1] >= dp[i + 1][j])) {
+        hunk.added.push({ line: j + 1, text: b[j] });
+        if (b[j].trim()) added.push(b[j]);
+        j++;
+      } else if (i < n) {
+        hunk.removed.push({ line: i + 1, text: a[i] });
+        if (a[i].trim()) removed.push(a[i]);
+        i++;
+      } else break;
+    }
+    hunks.push(hunk);
+  }
+
+  const changed = added.length > 0 || removed.length > 0;
+  return {
+    added,
+    removed,
+    changed,
+    added_count: added.length,
+    removed_count: removed.length,
+    hunks,
+    lines_added: hunks.reduce((s2, h) => s2 + h.added.length, 0),
+    lines_removed: hunks.reduce((s2, h) => s2 + h.removed.length, 0),
+  };
 }
 
 function logSync({ serverId, serverName, groupId, groupName, action, status, message, changes }) {
@@ -283,6 +329,13 @@ async function probeSyncServer(server, group, opts = {}) {
   const res = done.result || {};
   db.prepare('UPDATE servers SET last_sync_at = ?, last_status = ?, last_config = ?, last_config_at = ?, updated_at = ? WHERE id = ?')
     .run(now(), 'ok', res.content || local, now(), now(), server.id);
+  // 同步成功后保存一版配置历史，便于回滚
+  try {
+    versions.saveVersion(server.id, res.content || local, {
+      source: 'sync',
+      message: '同步到 ' + (server.name || '') + '（新增 ' + diff.added.length + '/删除 ' + diff.removed.length + ' 行）',
+    });
+  } catch (e) { console.error('[sync] 保存配置版本失败:', e.message); }
 
   const reloadMsg = res.reload_message || '无需重载';
   logSync({
@@ -413,8 +466,14 @@ async function syncServer(serverId, opts = {}) {
     reloadMsg = r.ok ? `${cmd} 成功` : `${cmd} 失败: ${r.stderr.trim() || r.stdout.trim()}`;
   }
 
-  db.prepare('UPDATE servers SET last_sync_at = ?, last_status = ?, updated_at = ? WHERE id = ?')
-    .run(now(), 'ok', now(), server.id);
+  db.prepare('UPDATE servers SET last_sync_at = ?, last_status = ?, last_config = ?, last_config_at = ?, updated_at = ? WHERE id = ?')
+    .run(now(), 'ok', local, now(), now(), server.id);
+  try {
+    versions.saveVersion(server.id, local, {
+      source: 'sync',
+      message: 'SSH 模式同步到 ' + (server.name || ''),
+    });
+  } catch (e) { console.error('[sync] 保存配置版本失败:', e.message); }
 
   logSync({
     serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,

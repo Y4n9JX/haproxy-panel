@@ -82,7 +82,8 @@ window.__hapParameterize = function (content, selected) {
 };
 
 /* ============ state ============ */
-const state = { groups: [], servers: [], logs: [], stats: {}, view: 'overview', user: null };
+const state = { groups: [], servers: [], logs: [], stats: {}, view: 'overview', user: null,
+  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], selected: new Set() };
 
 /* ============ utils ============ */
 const $ = s => document.querySelector(s);
@@ -225,6 +226,13 @@ async function loadAll() {
     apiGet('/api/groups'), apiGet('/api/servers'), apiGet('/api/logs?limit=100'), apiGet('/api/stats')
   ]);
   state.groups = g; state.servers = s; state.logs = l; state.stats = st;
+  // 附加数据（失败不影响主流程）
+  await Promise.all([
+    refreshTemplates(),
+    refreshAlerts(),
+    refreshAudit(),
+    state.view === 'traffic' ? loadDailyStatsQuiet(30) : Promise.resolve(),
+  ]);
 }
 
 function render() {
@@ -234,6 +242,10 @@ function render() {
   else if (v === 'groups') root.innerHTML = viewGroups();
   else if (v === 'servers') root.innerHTML = viewServers();
   else if (v === 'logs') root.innerHTML = viewLogs();
+  else if (v === 'templates') root.innerHTML = viewTemplates();
+  else if (v === 'traffic') root.innerHTML = viewTraffic();
+  else if (v === 'alerts') root.innerHTML = viewAlerts();
+  else if (v === 'audit') root.innerHTML = viewAudit();
   bindView();
 }
 
@@ -262,19 +274,25 @@ function viewOverview() {
   </div>`;
 }
 
+/** 分组自动同步状态标签 */
+function autoSyncTag(g) {
+  if (!g.auto_sync) return '<span class="tag">手动</span>';
+  return '<span class="tag ok">自动 · ' + (g.sync_interval || 15) + ' 分钟</span>';
+}
+
 function viewGroups() {
   return `
   <div class="row" style="margin-bottom:14px">
     <button class="btn primary" onclick="editGroup()">新建分组</button>
   </div>
   ${state.groups.length ? `<table>
-    <thead><tr><th>名称</th><th>描述</th><th>服务器</th><th>配置模板</th><th>操作</th></tr></thead>
+    <thead><tr><th>名称</th><th>描述</th><th>服务器</th><th>配置模板</th><th>自动同步</th><th>操作</th></tr></thead>
     <tbody>${state.groups.map(g => `<tr>
       <td><b>${esc(g.name)}</b></td>
       <td style="color:var(--fg2)">${esc(g.description || '—')}</td>
       <td><span class="tag">${g.server_count}</span></td>
-      <td class="mono" style="color:var(--fg3)">${g.template ? esc(g.template.split('\n')[0].slice(0, 60)) + (g.template.length > 60 ? '…' : '') : '—'}</td>
-      <td class="row">
+      <td class="mono" style="color:var(--fg3)">${g.template_id ? '模板: ' + esc((state.templates||[]).find(t=>t.id===g.template_id)?.name || g.template_id) : (g.template ? esc(g.template.split('\n')[0].slice(0, 60)) + (g.template.length > 60 ? '…' : '') : '—')}</td>
+      <td>${autoSyncTag(g)}</td>      <td class="row">
         <button class="btn sm" onclick="openGroup('${g.id}')">打开</button>
         <button class="btn sm" onclick="editGroup('${g.id}')">编辑</button>
         <button class="btn sm" onclick="groupInstallCmd('${g.id}')">组探针装机</button>
@@ -318,7 +336,9 @@ window.setGroupOpen = function (id, open) {
 
 /** 单台服务器行 */
 function serverRowHtml(s) {
+  const checked = state.selected && state.selected.has(s.id) ? ' checked' : '';
   return `<tr>
+      <td style="width:34px"><input type="checkbox" class="sel-box" ${checked} onchange="toggleSel('${s.id}')"></td>
       <td><b class="link" title="点击重命名" onclick="renameServer('${s.id}')">${esc(s.name)}</b>${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
       <td>${serverAddr(s)}</td>
       <td>${s.management_mode === 'ssh'
@@ -334,7 +354,7 @@ function serverRowHtml(s) {
         <div class="hint" title="转发到后端出站 ${fmtBytes(s.stats && s.stats.backend_out_bytes)}">↑ ${fmtBytes(s.stats && s.stats.backend_out_bytes)}</div>
         <div class="hint" title="自 haproxy 上次重启以来的累计连接总数（frontend stot）">累计会话 ${fmtCount((s.stats && s.stats.sessions) || 0)}</div>
       </td>
-      <td>${healthTag(s.stats)}<div><button class="btn sm" onclick="showTraffic('${s.id}')">详情</button></div></td>
+      <td>${(window.healthTagDebounced ? healthTagDebounced(s) : healthTag(s.stats))}<div><button class="btn sm" onclick="showTraffic('${s.id}')">详情</button></div></td>
       <td class="mono" style="color:var(--fg2)">${esc(s.config_path)}</td>
       <td>${s.last_status ? statusTag(s.last_status) : '<span class="tag">未同步</span>'}</td>
       <td style="color:var(--fg2)">${fmtTime(s.last_sync_at)}</td>
@@ -344,6 +364,7 @@ function serverRowHtml(s) {
         <button class="btn sm" onclick="testServer('${s.id}')">测试</button>
         <button class="btn sm" onclick="previewServer('${s.id}')">预览</button>
         <button class="btn sm" onclick="diffServer('${s.id}')">差异</button>
+        <button class="btn sm" onclick="showVersions('${s.id}')" title="查看/回滚历史配置版本">版本</button>
         <button class="btn sm primary" onclick="syncServer('${s.id}')">同步</button>
         <button class="btn sm" onclick="editServer('${s.id}')">编辑</button>
         <button class="btn sm danger" onclick="delServer('${s.id}')">删除</button>
@@ -378,7 +399,7 @@ function viewServers() {
   if (orphan.length) groups.push({ g: { id: '__orphan__', name: '未分组' }, ss: orphan });
 
   const head = `<table>
-    <thead><tr><th>名称</th><th>地址</th><th>认证</th><th title="haproxy 443 frontend 的累计流量（bin/bout）">443 总流量</th><th title="转发到后端 server 的累计流量（bin/bout）">转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
+    <thead><tr><th style="width:34px"><input type="checkbox" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="haproxy 443 frontend 的累计流量（bin/bout）">443 总流量</th><th title="转发到后端 server 的累计流量（bin/bout）">转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
 
   const bodies = groups.map(({ g, ss }) => {
     const open = isGroupOpen(g.id);
@@ -391,7 +412,7 @@ function viewServers() {
     return `
     <tbody class="${open ? 'grp-open' : 'grp-closed'}">
       <tr class="grp-head" data-grp="${esc(g.id)}" onclick="toggleGroup('${esc(g.id)}')">
-        <td colspan="10">
+        <td colspan="11">
           <div class="grp-head-inner">
             <span class="grp-caret">${open ? '▾' : '▸'}</span>
             <b>${esc(g.name)}</b>
@@ -416,9 +437,11 @@ function viewServers() {
   <div class="row" style="margin-bottom:14px">
     <button class="btn primary" onclick="editServer()">添加服务器</button>
     <button class="btn" onclick="toggleAllGroups(false)">全部展开</button>
+    <button class="btn" onclick="toggleSelAll()">全选/取消全选</button>
     <button class="btn" onclick="toggleAllGroups(true)">全部收起</button>
     <span class="hint">共 ${state.servers.length} 台服务器 / ${groups.length} 个分组，点击分组行可展开收起</span>
   </div>
+  ${batchBarHtml()}
   ${head}${bodies}</table>`;
 }
 
@@ -733,7 +756,22 @@ window.editGroup = function (id) {
   const m = openModal(g ? '编辑分组' : '新建分组', `
     <div class="field"><label>名称 *</label><input id="g-name" value="${esc(g?.name || '')}" placeholder="例如：生产环境-华东"></div>
     <div class="field"><label>描述</label><input id="g-desc" value="${esc(g?.description || '')}"></div>
-    <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
+    <div class="field"><label>引用独立模板（可选）</label>
+      <select id="g-template-id">
+        <option value="">不使用（使用下方内嵌模板）</option>
+        ${(state.templates || []).map(t => `<option value="${t.id}" ${g?.template_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+      </select>
+      <div class="hint">选中后本组使用独立模板内容；模板改动后本组自动跟随，无需复制粘贴。</div>
+    </div>
+    <div class="grid2">
+      <div class="field"><label>自动同步</label>
+        <select id="g-auto-sync"><option value="0" ${!g?.auto_sync ? 'selected' : ''}>关闭</option><option value="1" ${g?.auto_sync ? 'selected' : ''}>开启</option></select>
+      </div>
+      <div class="field"><label>自动同步间隔（分钟）</label>
+        <input id="g-sync-interval" type="number" min="1" value="${g?.sync_interval || 15}" ${g?.auto_sync ? '' : 'disabled'}>
+        <div class="hint">开启后由面板调度器按间隔自动同步本组（各组错峰执行）。</div>
+      </div>
+    </div>    <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
     <div class="field">
       <label>HAProxy 配置模板</label>
       <div class="viz-tabs">
@@ -893,6 +931,14 @@ window.editGroup = function (id) {
 
   m.querySelector('#g-viz-add').onclick = () => { vizAddRule(m); updateCount(); };
 
+  // 自动同步开关与间隔输入联动
+  const autoSel = m.querySelector('#g-auto-sync');
+  const intInput = m.querySelector('#g-sync-interval');
+  if (autoSel && intInput) {
+    const syncFn = () => { intInput.disabled = autoSel.value !== '1'; };
+    autoSel.onchange = syncFn; syncFn();
+  }
+
   m.querySelector('#g-save').onclick = async () => {
     const name = m.querySelector('#g-name').value.trim();
     if (!name) return toast('名称不能为空', 'err');
@@ -904,7 +950,15 @@ window.editGroup = function (id) {
       const ok = await vizRender(m);
       if (!ok) return;
     }
-    const payload = { name, description: m.querySelector('#g-desc').value, vars, template: m.querySelector('#g-template').value };
+    const payload = {
+      name,
+      description: m.querySelector('#g-desc').value,
+      vars,
+      template: m.querySelector('#g-template').value,
+      template_id: m.querySelector('#g-template-id') ? (m.querySelector('#g-template-id').value || null) : null,
+      auto_sync: m.querySelector('#g-auto-sync') ? m.querySelector('#g-auto-sync').value === '1' : false,
+      sync_interval: m.querySelector('#g-sync-interval') ? Number(m.querySelector('#g-sync-interval').value || 15) : 15,
+    };
     try {
       if (g) await apiPut('/api/groups/' + g.id, payload); else await apiPost('/api/groups', payload);
       closeModal(); toast(g ? '分组已更新' : '分组已创建', 'ok'); await loadAll(); render();
@@ -1514,10 +1568,15 @@ backend {{ this.name }}_be
 `;
 
 document.querySelectorAll('.tab').forEach(t => {
-  t.onclick = () => {
+  t.onclick = async () => {
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
     state.view = t.dataset.view;
+    // 首次进入某些页时按需拉取附加数据
+    if (state.view === 'traffic') { await loadDailyStatsQuiet(30); }
+    if (state.view === 'templates' && !(state.templates || []).length) { await refreshTemplates().catch(() => {}); }
+    if (state.view === 'alerts' && !(state.alerts || []).length) { await refreshAlerts().catch(() => {}); }
+    if (state.view === 'audit' && !(state.audit || []).length) { await refreshAudit().catch(() => {}); }
     render();
   };
 });

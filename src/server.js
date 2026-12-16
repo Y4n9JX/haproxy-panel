@@ -6,12 +6,16 @@ const {
   db, uid, now, rowToGroup, rowToServer, encryptSecret, parseJson,
   createUser, getUserByName, getUser, listUsers, setUserPassword, deleteUser, countAdmins,
   createSession, getSessionUser, deleteSession, purgeSessions, publicUser, verifyPassword,
+  listAudit,
 } = require('./db');
 const sync = require('./sync');
 const ssh = require('./ssh');
 const inspect = require('./inspect');
 const probe = require('./probe');
 const rules = require('./rules');
+const alert = require('./alert');
+const versions = require('./versions');
+const scheduler = require('./scheduler');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const PORT = Number(process.env.PORT || 8787);
@@ -211,11 +215,13 @@ route('POST', '/api/auth/login', async (req, res) => {
   }
   const ip = req.socket.remoteAddress || '';
   const sess = createSession(u.id, ip, req.headers['user-agent'] || '', SESSION_TTL_HOURS);
+  alert.audit(req, 'login', { user: u, targetType: 'user', targetId: u.id, targetName: u.username, detail: '登录成功' });
   setSessionCookie(res, sess.token, SESSION_TTL_HOURS * 3600);
   json(res, 200, { user: publicUser(u), token: sess.token, expires_at: sess.expires });
 });
 
 route('POST', '/api/auth/logout', (req, res) => {
+  audit(req, 'logout', { targetType: 'user', targetName: (auditUser(req) || {}).username || '', detail: '退出登录' });
   deleteSession(parseCookies(req)[SESSION_COOKIE]);
   clearSessionCookie(res);
   json(res, 200, { ok: true });
@@ -236,12 +242,24 @@ route('POST', '/api/auth/password', async (req, res) => {
   if (!verifyPassword(oldPwd, u.password_hash)) return json(res, 400, { error: '当前密码不正确' });
   if (newPwd.length < 6) return json(res, 400, { error: '新密码至少 6 位' });
   setUserPassword(u.id, newPwd);
+  audit(req, 'change_password', { user: u, targetType: 'user', targetId: u.id, targetName: u.username, detail: '修改自己的密码' });
   // 修改密码后使其它会话失效
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(u.id, parseCookies(req)[SESSION_COOKIE] || '');
   json(res, 200, { ok: true });
 });
 
 // ---- users (admin only) ----
+/** 取当前用户（供审计用） */
+function auditUser(req) {
+  try { return currentUser(req); } catch { return null; }
+}
+
+/** 记录审计日志 */
+function audit(req, action, extra = {}) {
+  const u = auditUser(req);
+  alert.audit(req, action, Object.assign({ user: u }, extra || {}));
+}
+
 function requireAdmin(req, res) {
   const u = currentUser(req);
   if (!u || u.role !== 'admin') { json(res, 403, { error: '需要管理员权限' }); return null; }
@@ -262,6 +280,7 @@ route('POST', '/api/users', async (req, res) => {
   if (password.length < 6) return json(res, 400, { error: '密码至少 6 位' });
   if (getUserByName(username)) return json(res, 409, { error: '用户名已存在' });
   const u = createUser(username, password, b.role === 'viewer' ? 'viewer' : 'admin');
+  audit(req, 'user_create', { targetType: 'user', targetId: u.id, targetName: u.username, detail: '角色: ' + u.role });
   json(res, 201, publicUser(u));
 });
 
@@ -288,6 +307,7 @@ route('PUT', '/api/users/:id', async (req, res, p) => {
     db.prepare('UPDATE users SET enabled = ?, updated_at = ? WHERE id = ?').run(on, now(), p.id);
     if (!on) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(p.id);
   }
+  audit(req, 'user_update', { targetType: 'user', targetId: p.id, targetName: (getUser(p.id) || {}).username || '', detail: '修改用户属性' });
   json(res, 200, publicUser(getUser(p.id)));
 });
 
@@ -298,6 +318,7 @@ route('DELETE', '/api/users/:id', (req, res, p) => {
   if (u.role === 'admin' && countAdmins() <= 1) {
     return json(res, 400, { error: '至少保留一个管理员' });
   }
+  audit(req, 'user_delete', { targetType: 'user', targetId: p.id, targetName: u.username, detail: '删除用户' });
   deleteUser(p.id);
   json(res, 200, { ok: true });
 });
@@ -314,9 +335,10 @@ route('POST', '/api/groups', async (req, res) => {
   const b = await readBody(req);
   if (!b.name) return json(res, 400, { error: 'name required' });
   const id = uid();
-  db.prepare(`INSERT INTO groups (id,name,description,template,vars,sync_interval,auto_sync,created_at,updated_at)
-              VALUES (?,?,?,?,?,?,?,?,?)`)
-    .run(id, b.name, b.description || '', b.template || '', JSON.stringify(b.vars || {}), b.sync_interval | 0, b.auto_sync ? 1 : 0, now(), now());
+  db.prepare(`INSERT INTO groups (id,name,description,template,template_id,vars,sync_interval,auto_sync,created_at,updated_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(id, b.name, b.description || '', b.template || '', b.template_id || null, JSON.stringify(b.vars || {}), b.sync_interval | 0, b.auto_sync ? 1 : 0, now(), now());
+  audit(req, 'group_create', { targetType: 'group', targetId: id, targetName: b.name, detail: '新建分组' });
   json(res, 201, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(id)));
 });
 
@@ -331,10 +353,12 @@ route('PUT', '/api/groups/:id', async (req, res, p) => {
   const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id);
   if (!g) return json(res, 404, { error: 'not found' });
   const b = await readBody(req);
-  db.prepare(`UPDATE groups SET name=?,description=?,template=?,vars=?,sync_interval=?,auto_sync=?,updated_at=? WHERE id=?`)
+  db.prepare(`UPDATE groups SET name=?,description=?,template=?,template_id=?,vars=?,sync_interval=?,auto_sync=?,updated_at=? WHERE id=?`)
     .run(b.name ?? g.name, b.description ?? g.description, b.template ?? g.template,
+      (b.template_id !== undefined ? (b.template_id || null) : g.template_id),
       b.vars !== undefined ? JSON.stringify(b.vars) : g.vars,
       b.sync_interval ?? g.sync_interval, (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : g.auto_sync), now(), p.id);
+  audit(req, 'group_update', { targetType: 'group', targetId: p.id, targetName: b.name ?? g.name, detail: '修改分组/模板/自动同步设置' });
   json(res, 200, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id)));
 });
 
@@ -381,6 +405,8 @@ route('POST', '/api/rules/render', async (req, res) => {
 });
 
 route('DELETE', '/api/groups/:id', (req, res, p) => {
+  const g = db.prepare('SELECT name FROM groups WHERE id = ?').get(p.id);
+  audit(req, 'group_delete', { targetType: 'group', targetId: p.id, targetName: (g || {}).name || '', detail: '删除分组' });
   db.prepare('DELETE FROM groups WHERE id = ?').run(p.id);
   json(res, 200, { ok: true });
 });
@@ -427,7 +453,8 @@ route('DELETE', '/api/groups/:id/install-tokens/:tid', (req, res, p) => {
 // ---- servers ----
 route('GET', '/api/servers', (req, res) => {
   const rows = db.prepare('SELECT * FROM servers ORDER BY group_id, name').all();
-  json(res, 200, rows.map(rowToServer));
+  // 附加后端健康去抖状态（瞬时异常 vs 确认异常）
+  json(res, 200, rows.map(r => ({ ...rowToServer(r), health: scheduler.getHealth(r.id) })));
 });
 
 /**
@@ -645,6 +672,8 @@ route('GET', '/api/stats/traffic', (req, res, p, url) => {
   json(res, 200, { group_id: gid || '', total: sum, items });
 });
 route('DELETE', '/api/servers/:id', (req, res, p) => {
+  const s = db.prepare('SELECT name FROM servers WHERE id = ?').get(p.id);
+  audit(req, 'server_delete', { targetType: 'server', targetId: p.id, targetName: (s || {}).name || '', detail: '删除服务器' });
   db.prepare('DELETE FROM servers WHERE id = ?').run(p.id);
   json(res, 200, { ok: true });
 });
@@ -761,6 +790,310 @@ route('POST', '/api/sync-all', async (req, res) => {
   catch (e) { json(res, 500, { error: String(e.message) }); }
 });
 
+
+// ============================================================
+// 审计日志
+// ============================================================
+route('GET', '/api/audit', (req, res, p, url) => {
+  const limit = Number(url.searchParams.get('limit') || 200);
+  const offset = Number(url.searchParams.get('offset') || 0);
+  json(res, 200, listAudit(limit, offset));
+});
+
+route('DELETE', '/api/audit', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  audit(req, 'audit_clear', { targetType: 'system', detail: '清空审计日志' });
+  db.prepare('DELETE FROM audit_log').run();
+  json(res, 200, { ok: true });
+});
+
+// ============================================================
+// 告警
+// ============================================================
+route('GET', '/api/alerts/settings', (req, res) => {
+  json(res, 200, alert.alertSettings());
+});
+
+route('PUT', '/api/alerts/settings', async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = await readBody(req).catch(() => ({}));
+  const next = alert.saveAlertSettings(b);
+  audit(req, 'alert_settings_update', { targetType: 'system', detail: '更新告警设置' });
+  json(res, 200, next);
+});
+
+route('GET', '/api/alerts', (req, res, p, url) => {
+  const limit = Number(url.searchParams.get('limit') || 100);
+  json(res, 200, alert.listAlerts(limit));
+});
+
+route('DELETE', '/api/alerts', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  audit(req, 'alert_clear', { targetType: 'system', detail: '清空告警记录' });
+  alert.clearAlerts();
+  json(res, 200, { ok: true });
+});
+
+/** 手动触发一次告警测试（验证 webhook 是否通） */
+route('POST', '/api/alerts/test', async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const cfg = alert.alertSettings();
+  if (!cfg.webhook) return json(res, 400, { error: '尚未配置 webhook 地址' });
+  const row = alert.raiseAlert({
+    type: 'test', level: 'info',
+    message: '这是一条测试告警：HAProxy 面板 webhook 配置验证',
+    detail: '收到即表示 webhook 推送正常。',
+  });
+  json(res, 200, { ok: true, message: '已发送测试告警，请检查接收端', alert: row });
+});
+
+// ============================================================
+// 配置版本历史
+// ============================================================
+route('GET', '/api/servers/:id/versions', (req, res, p, url) => {
+  const limit = Number(url.searchParams.get('limit') || 30);
+  json(res, 200, versions.listVersions(p.id, limit));
+});
+
+route('GET', '/api/versions/:vid', (req, res, p) => {
+  const v = versions.getVersion(p.vid);
+  if (!v) return json(res, 404, { error: 'not found' });
+  json(res, 200, v);
+});
+
+route('GET', '/api/servers/:id/versions/:vid/diff', (req, res, p) => {
+  const v = versions.getVersion(p.vid);
+  if (!v) return json(res, 404, { error: 'not found' });
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
+  const current = s ? (s.last_config || '') : '';
+  const diff = sync.diffSummary(current, v.content || '');
+  json(res, 200, { version: { id: v.id, created_at: v.created_at, source: v.source, message: v.message, size: (v.content || '').length }, diff });
+});
+
+/** 回滚到指定版本 */
+route('POST', '/api/servers/:id/versions/:vid/rollback', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const v = versions.getVersion(p.vid);
+  if (!v) return json(res, 404, { error: 'not found' });
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
+  if (!s) return json(res, 404, { error: 'server not found' });
+  try {
+    // 把历史版本写回该服务器的"期望配置"（分组模板的渲染结果）
+    // 探针模式下最安全的做法是走 apply_config 任务：写远端 + 校验 + reload
+    const task = probe.createTask(s.id, 'apply_config', {
+      content: v.content,
+      config_path: s.config_path,
+      reload: true,
+      reload_cmd: s.reload_cmd || '',
+      service_name: s.service_name || 'haproxy',
+    });
+    const done = await probe.waitTask(task.id, Number(process.env.PROBE_APPLY_TIMEOUT_MS || 10 * 60 * 1000));
+    if (!done) return json(res, 500, { error: '探针未响应，回滚超时' });
+    if (done.status !== 'ok') {
+      return json(res, 500, { error: done.error || '回滚失败' });
+    }
+    db.prepare('UPDATE servers SET last_config = ?, last_config_at = ?, last_sync_at = ?, last_status = ?, updated_at = ? WHERE id = ?')
+      .run(v.content, now(), now(), 'ok', now(), s.id);
+    versions.saveVersion(s.id, v.content, { source: 'rollback', message: '回滚到版本 #' + v.id });
+    sync.logSync({
+      serverId: s.id, serverName: s.name, groupId: s.group_id,
+      action: 'rollback', status: 'ok',
+      message: '已回滚到配置版本 #' + v.id, changes: {},
+    });
+    audit(req, 'config_rollback', { targetType: 'server', targetId: s.id, targetName: s.name, detail: '回滚到版本 #' + v.id });
+    json(res, 200, { ok: true, message: '已回滚到版本 #' + v.id });
+  } catch (e) {
+    json(res, 500, { error: String(e.message || e) });
+  }
+});
+
+route('DELETE', '/api/versions/:vid', (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const v = versions.getVersion(p.vid);
+  if (v) audit(req, 'version_delete', { targetType: 'server', targetId: v.server_id, targetName: v.server_name, detail: '删除配置版本 #' + p.vid });
+  versions.deleteVersion(p.vid);
+  json(res, 200, { ok: true });
+});
+
+// ============================================================
+// 独立模板
+// ============================================================
+route('GET', '/api/templates', (req, res) => {
+  json(res, 200, versions.listTemplates());
+});
+
+route('GET', '/api/templates/:id', (req, res, p) => {
+  const t = versions.getTemplate(p.id);
+  if (!t) return json(res, 404, { error: 'not found' });
+  json(res, 200, t);
+});
+
+route('POST', '/api/templates', async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const b = await readBody(req);
+  try {
+    const t = versions.createTemplate({ name: b.name, description: b.description, content: b.content });
+    audit(req, 'template_create', { targetType: 'template', targetId: t.id, targetName: t.name, detail: '新建模板' });
+    json(res, 201, t);
+  } catch (e) {
+    json(res, e.status || 400, { error: String(e.message) });
+  }
+});
+
+route('PUT', '/api/templates/:id', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const b = await readBody(req);
+  try {
+    const t = versions.updateTemplate(p.id, b);
+    audit(req, 'template_update', { targetType: 'template', targetId: t.id, targetName: t.name, detail: '修改模板' });
+    json(res, 200, t);
+  } catch (e) {
+    json(res, e.status || 400, { error: String(e.message) });
+  }
+});
+
+route('DELETE', '/api/templates/:id', (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const t = versions.getTemplate(p.id);
+  if (t) audit(req, 'template_delete', { targetType: 'template', targetId: p.id, targetName: t.name, detail: '删除模板' });
+  versions.deleteTemplate(p.id);
+  json(res, 200, { ok: true });
+});
+
+// ============================================================
+// 批量操作
+// ============================================================
+route('POST', '/api/servers/batch', async (req, res) => {
+  const b = await readBody(req).catch(() => ({}));
+  const ids = Array.isArray(b.ids) ? b.ids.map(String).filter(Boolean) : [];
+  const action = String(b.action || '').trim();
+  if (!ids.length) return json(res, 400, { error: '请先选择服务器' });
+  const servers = ids.map(id => db.prepare('SELECT * FROM servers WHERE id = ?').get(id)).filter(Boolean);
+  if (!servers.length) return json(res, 404, { error: '未找到选中的服务器' });
+
+  if (action === 'move') {
+    const gid = String(b.group_id || '');
+    if (!gid) return json(res, 400, { error: '请选择目标分组' });
+    const g = db.prepare('SELECT id,name FROM groups WHERE id = ?').get(gid);
+    if (!g) return json(res, 400, { error: '目标分组不存在' });
+    const moved = [];
+    const failed = [];
+    for (const s of servers) {
+      try {
+        let newName = s.name;
+        let i = 2;
+        while (db.prepare('SELECT 1 FROM servers WHERE group_id = ? AND name = ? AND id <> ?').get(gid, newName, s.id)) {
+          newName = s.name + '-' + i; i++;
+        }
+        db.prepare('UPDATE servers SET group_id = ?, name = ?, updated_at = ? WHERE id = ?').run(gid, newName, now(), s.id);
+        moved.push({ id: s.id, name: newName });
+      } catch (e) { failed.push({ id: s.id, error: String(e.message) }); }
+    }
+    audit(req, 'batch_move', { targetType: 'group', targetId: gid, targetName: g.name, detail: '移动 ' + moved.length + ' 台服务器' });
+    return json(res, 200, { ok: true, action, moved, failed });
+  }
+
+  if (action === 'enable' || action === 'disable') {
+    const on = action === 'enable' ? 1 : 0;
+    for (const s of servers) db.prepare('UPDATE servers SET enabled = ?, updated_at = ? WHERE id = ?').run(on, now(), s.id);
+    audit(req, 'batch_' + action, { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: (on ? '启用' : '停用') + ' ' + servers.length + ' 台' });
+    return json(res, 200, { ok: true, action, count: servers.length });
+  }
+
+  if (action === 'sync') {
+    const opts = { dryRun: !!b.dryRun, reload: b.reload !== false, skipUnchanged: b.skipUnchanged !== false };
+    const results = [];
+    for (const s of servers) {
+      try { results.push({ id: s.id, server: s.name, ...(await sync.syncServer(s.id, opts)) }); }
+      catch (e) { results.push({ id: s.id, server: s.name, ok: false, error: String(e.message) }); }
+    }
+    audit(req, 'batch_sync', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量同步 ' + servers.length + ' 台' });
+    return json(res, 200, { ok: true, action, total: results.length, results });
+  }
+
+  if (action === 'upgrade-agent') {
+    const results = [];
+    for (const s of servers) {
+      if (sync.modeOf(s) !== 'probe') { results.push({ id: s.id, server: s.name, ok: false, message: '仅探针模式支持' }); continue; }
+      try {
+        const task = probe.createTask(s.id, 'upgrade', {});
+        const done = await probe.waitTask(task.id, Number(process.env.PROBE_UPGRADE_TIMEOUT_MS || 120000));
+        results.push({
+          id: s.id, server: s.name,
+          ok: !!(done && done.status === 'ok'),
+          message: done ? (done.result?.message || done.error || '') : '探针未响应',
+          upgraded: !!(done && done.result?.upgraded),
+        });
+      } catch (e) { results.push({ id: s.id, server: s.name, ok: false, message: String(e.message) }); }
+    }
+    audit(req, 'batch_upgrade', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量升级 agent ' + servers.length + ' 台' });
+    return json(res, 200, { ok: true, action, total: results.length, results });
+  }
+
+  if (action === 'rename') {
+    const prefix = String(b.prefix || '').trim();
+    if (!prefix) return json(res, 400, { error: '请填写名称前缀' });
+    const results = [];
+    for (const s of servers) {
+      try {
+        let newName = prefix + s.name;
+        let i = 2;
+        while (db.prepare('SELECT 1 FROM servers WHERE group_id = ? AND name = ? AND id <> ?').get(s.group_id, newName, s.id)) {
+          newName = prefix + s.name + '-' + i; i++;
+        }
+        db.prepare('UPDATE servers SET name = ?, updated_at = ? WHERE id = ?').run(newName, now(), s.id);
+        results.push({ id: s.id, server: s.name, ok: true, newName });
+      } catch (e) { results.push({ id: s.id, server: s.name, ok: false, error: String(e.message) }); }
+    }
+    audit(req, 'batch_rename', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量重命名（前缀 ' + prefix + '）' });
+    return json(res, 200, { ok: true, action, results });
+  }
+
+  if (action === 'delete') {
+    if (!requireAdmin(req, res)) return;
+    for (const s of servers) db.prepare('DELETE FROM servers WHERE id = ?').run(s.id);
+    audit(req, 'batch_delete', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量删除 ' + servers.length + ' 台' });
+    return json(res, 200, { ok: true, action, count: servers.length });
+  }
+
+  return json(res, 400, { error: '未知批量操作: ' + action });
+});
+
+// ============================================================
+// 健康去抖状态
+// ============================================================
+route('GET', '/api/servers/:id/health', (req, res, p) => {
+  json(res, 200, scheduler.getHealth(p.id));
+});
+
+// ============================================================
+// 每日流量（按天汇总，长期保留）
+// ============================================================
+route('GET', '/api/daily-stats', (req, res, p, url) => {
+  const gid = String(url.searchParams.get('group_id') || '');
+  const days = Math.min(Number(url.searchParams.get('days') || 30), 365);
+  let sql = 'SELECT * FROM daily_stats WHERE 1=1';
+  const args = [];
+  if (gid) { sql += ' AND group_id = ?'; args.push(gid); }
+  sql += ' ORDER BY day DESC LIMIT ?';
+  args.push(days * 200);
+  const rows = db.prepare(sql).all(...args);
+  // 汇总每个日期
+  const byDay = new Map();
+  for (const r of rows) {
+    if (!byDay.has(r.day)) byDay.set(r.day, { day: r.day, in_bytes: 0, out_bytes: 0, be_in_bytes: 0, be_out_bytes: 0, sessions: 0, servers: 0, srv_down: 0 });
+    const a = byDay.get(r.day);
+    a.in_bytes += Number(r.in_bytes || 0);
+    a.out_bytes += Number(r.out_bytes || 0);
+    a.be_in_bytes += Number(r.be_in_bytes || 0);
+    a.be_out_bytes += Number(r.be_out_bytes || 0);
+    a.sessions += Number(r.sessions || 0);
+    a.servers++;
+    a.srv_down += Number(r.srv_down || 0);
+  }
+  json(res, 200, Array.from(byDay.values()).sort((a, b) => a.day < b.day ? 1 : -1).slice(0, days));
+});
+
 // ---- logs ----
 route('GET', '/api/logs', (req, res, p, url) => {
   const limit = Math.min(Number(url.searchParams.get('limit') || 100), 500);
@@ -856,6 +1189,8 @@ function bootstrap() {
   setInterval(() => {
     try { probe.cleanupStaleTasks(); } catch (e) { /* 忽略 */ }
   }, 60 * 1000).unref();
+  // 调度器：分组自动同步 / 后端健康去抖 / 告警巡检
+  try { scheduler.start(); } catch (e) { console.error('[scheduler] 启动失败:', e.message); }
 }
 
 bootstrap();

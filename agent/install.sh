@@ -46,6 +46,7 @@ FORCE=0
 HAPROXY_INSTALL="auto"
 AGENT_REPO="Y4n9JX/haproxy-panel"
 AGENT_PATH="agent/haproxy-agent.js"
+HAP_PATH="agent/hap.js"
 # raw.githubusercontent 对 main 分支有 CDN 缓存，可能返回旧版本。
 # 先通过 GitHub API 拿到 main 的最新 commit sha，再按 sha 下载（sha 路径不会被缓存）。
 AGENT_SHA=""
@@ -272,6 +273,38 @@ else
   log "agent 已是最新版本 ($LOCAL_VER)，跳过下载"
 fi
 chmod 755 "$INSTALL_DIR/haproxy-agent.js"
+# ---- 下载 hap 管理命令（hap.js）并安装 /usr/local/bin/hap ----
+fetch_hap() {
+  local url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$INSTALL_DIR/hap.js"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$INSTALL_DIR/hap.js" "$url"
+  else
+    return 127
+  fi
+}
+if [ -n "$AGENT_SHA" ]; then
+  fetch_hap "https://raw.githubusercontent.com/$AGENT_REPO/$AGENT_SHA/$HAP_PATH" || true
+fi
+if ! grep -q "hap-cli" "$INSTALL_DIR/hap.js" 2>/dev/null; then
+  fetch_hap "https://raw.githubusercontent.com/$AGENT_REPO/main/$HAP_PATH?v=$(date +%s)" || true
+fi
+if ! grep -q "hap-cli" "$INSTALL_DIR/hap.js" 2>/dev/null; then
+  fetch_hap "https://cdn.jsdelivr.net/gh/$AGENT_REPO@main/$HAP_PATH" || true
+fi
+if grep -q "hap-cli" "$INSTALL_DIR/hap.js" 2>/dev/null; then
+  chmod 755 "$INSTALL_DIR/hap.js"
+  cat > /usr/local/bin/hap <<HAPWRAP
+#!/bin/sh
+# HAProxy Panel Agent 管理命令
+exec /usr/bin/env node $INSTALL_DIR/hap.js "$@"
+HAPWRAP
+  chmod 755 /usr/local/bin/hap
+  log "已安装管理命令: hap (status | update | uninstall)"
+else
+  log "警告: hap.js 下载失败，跳过 hap 命令安装"
+fi
 
 if [ -n "$GROUP_TOKEN" ]; then
   CRED_ARG="--group-token $GROUP_TOKEN"
