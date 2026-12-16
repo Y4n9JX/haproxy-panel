@@ -158,10 +158,17 @@ function register({ install_token, group_token, probe_key, hostname, platform, a
     .run(now(), 'online', JSON.stringify(info), agent_version || '', info.config_path, info.service_name, now(), server.id);
   // 组级令牌建档的机器：记录 host / machine_id，便于再次装机时命中同一条记录
   if (machine_id) db.prepare('UPDATE servers SET machine_id = ? WHERE id = ?').run(String(machine_id), server.id);
-  if (effectiveHostIp && consumed && consumed.viaGroup) {
+  if (effectiveHostIp) {
     // 探针自管机器：以 agent 上报的 IP 为准（重装/换 IP 后可自动纠正）
-    db.prepare('UPDATE servers SET host = ? WHERE id = ? AND (host IS NULL OR host = ? OR auto_managed = 1)')
-      .run(String(effectiveHostIp), server.id, '');
+    const isProbeMode = (server.management_mode || 'probe') === 'probe';
+    if (consumed && consumed.viaGroup) {
+      db.prepare('UPDATE servers SET host = ? WHERE id = ? AND (host IS NULL OR host = ? OR auto_managed = 1)')
+        .run(String(effectiveHostIp), server.id, '');
+    } else if (isProbeMode) {
+      // 探针模式下 host 仅代表本机地址（探针不走 SSH），以 agent 上报值为准
+      db.prepare('UPDATE servers SET host = ?, updated_at = ? WHERE id = ? AND management_mode = \'probe\'')
+        .run(String(effectiveHostIp), now(), server.id);
+    }
   }
 
   // 上报的现有 haproxy 配置全文入库 —— 这就是「添加服务器后自动读取现成配置」
@@ -271,7 +278,14 @@ function cleanupStaleTasks() {
  * agent 领取任务。
  * 返回待执行任务列表，并顺带把超时的任务标记为 timeout。
  */
-function poll(serverId) {
+/**
+ * 探针轮询。
+ *
+ * hostIp：agent 心跳时上报的本机 IP。
+ * 机器换 IP（云厂商漂移 / 重装 / 换机）后，面板必须能自动纠正 host，
+ * 否则面板永远显示旧 IP，SSH 模式也会连不上。
+ */
+function poll(serverId, hostIpRaw) {
   // 超时清理（全局，不限于当前服务器）。
   // pending 与 running 都要处理：running 是 agent 已领取但执行中，若 agent 中途掉线，
   // 任务会永远卡在 running，导致面板侧 waitTask 一直等到超时。
@@ -289,6 +303,27 @@ function poll(serverId) {
 
   db.prepare('UPDATE servers SET last_seen = ?, agent_status = ?, updated_at = ? WHERE id = ?')
     .run(now(), 'online', now(), serverId);
+
+  // IP 自动纠正：agent 心跳上报的 IP 与库里的不一致时更新。
+  // 只更新探针自管（auto_managed=1）的机器，避免覆盖用户手工填写的 SSH 目标 IP。
+  const reported = normalizeIp(hostIpRaw);
+  if (reported && !isPrivateIp(reported)) {
+    const cur = db.prepare('SELECT host, auto_managed, management_mode, name, group_id FROM servers WHERE id = ?').get(serverId);
+    // 纠正条件：探针模式下 host 就是"这台机器的公网地址"（探针不走 SSH，host 仅用于展示/回连），
+    // 因此 agent 上报的 IP 始终是权威值；SSH 模式的 host 是用户手填的跳板/目标 IP，绝不能覆盖。
+    const canCorrect = cur && (cur.management_mode === 'probe' || cur.auto_managed === 1);
+    if (canCorrect && cur.host !== reported) {
+      const oldHost = cur.host || '';
+      db.prepare('UPDATE servers SET host = ?, updated_at = ? WHERE id = ?').run(reported, now(), serverId);
+      console.log('[probe] IP 变化：' + serverId + ' ' + oldHost + ' -> ' + reported);
+      // 记录一条审计轨迹，便于回溯"IP 什么时候变的"
+      try {
+        db.prepare('INSERT INTO sync_logs (server_id,server_name,group_id,action,status,message,changes,created_at) VALUES (?,?,?,?,?,?,?,?)')
+          .run(serverId, cur.name || '', cur.group_id || '', 'ip-change', 'ok',
+            'IP 自动更新: ' + (oldHost || '(空)') + ' -> ' + reported, '{}', now());
+      } catch (e) { /* 审计写入失败不影响轮询 */ }
+    }
+  }
 
   return tasks.map(t => ({
     id: t.id,

@@ -264,6 +264,7 @@ function batchBarHtml() {
     <select id="b-group"><option value="">批量移动到分组…</option>${opts}</select>
     <button class="btn sm" onclick="batchMove()">移动</button>
     <button class="btn sm" onclick="batchAction('sync')">批量同步</button>
+    <button class="btn sm" onclick="batchAction('reload')">批量平滑重载</button>
     <button class="btn sm" onclick="batchAction('upgrade-agent')">批量升级 Agent</button>
     <button class="btn sm" onclick="batchAction('enable')">批量启用</button>
     <button class="btn sm" onclick="batchAction('disable')">批量停用</button>
@@ -287,6 +288,7 @@ window.batchMove = async function () {
 window.batchAction = async function (action) {
   if (action === 'delete' && !confirm(`确定删除选中的 ${state.selected.size} 台服务器？此操作不可恢复。`)) return;
   if (action === 'sync' && !confirm(`同步选中的 ${state.selected.size} 台服务器？会改写远端 haproxy.cfg 并 reload。`)) return;
+  if (action === 'reload' && !confirm(`对选中的 ${state.selected.size} 台服务器执行平滑重载？现有连接不会中断。`)) return;
   document.querySelector('#b-result').textContent = '执行中…';
   try {
     const r = await apiPost('/api/servers/batch', { ids: [...state.selected], action });

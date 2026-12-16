@@ -365,6 +365,7 @@ function serverRowHtml(s) {
         <button class="btn sm" onclick="previewServer('${s.id}')">预览</button>
         <button class="btn sm" onclick="diffServer('${s.id}')">差异</button>
         <button class="btn sm" onclick="showVersions('${s.id}')" title="查看/回滚历史配置版本">版本</button>
+        <button class="btn sm" onclick="reloadServer('${s.id}')" title="平滑重载 haproxy，不断开现有连接">重载</button>
         <button class="btn sm primary" onclick="syncServer('${s.id}')">同步</button>
         <button class="btn sm" onclick="editServer('${s.id}')">编辑</button>
         <button class="btn sm danger" onclick="delServer('${s.id}')">删除</button>
@@ -424,7 +425,8 @@ function viewServers() {
             <span class="grp-ops" onclick="event.stopPropagation()">
               ${g.id === '__orphan__' ? '' : `<button class="btn sm" onclick="openGroup('${esc(g.id)}')">管理</button>
               <button class="btn sm" onclick="groupInstallCmd('${esc(g.id)}')">组装机</button>`}
-              ${g.id === '__orphan__' ? '' : `<button class="btn sm primary" onclick="syncGroup('${esc(g.id)}')">同步本组</button>`}
+              ${g.id === '__orphan__' ? '' : `<button class="btn sm primary" onclick="syncGroup('${esc(g.id)}')">同步本组</button>
+              ${g.id === '__orphan__' ? '' : `<button class="btn sm" onclick="reloadGroup('${esc(g.id)}')" title="对本组所有服务器执行平滑重载">重载本组</button>`}`}
             </span>
           </div>
         </td>
@@ -1298,6 +1300,37 @@ window.upgradeAgent = async function (id) {
     toast('升级失败：' + e.message);
   }
   loadAll();
+};
+
+window.reloadServer = async function (id) {
+  const s = state.servers.find(x => x.id === id);
+  const name = s ? s.name : id;
+  toast('正在平滑重载 ' + name + ' …');
+  try {
+    const r = await apiPost('/api/servers/' + id + '/reload', { graceful: true });
+    if (r && r.ok) toast((r.message || '平滑重载完成') + (r.service_state ? '（' + r.service_state + '）' : ''), 'ok');
+    else toast('重载失败：' + ((r && r.message) || '未知错误'), 'err');
+  } catch (e) {
+    toast('重载失败：' + e.message, 'err');
+  }
+  loadAll();
+};
+
+window.reloadGroup = async function (id) {
+  const g = state.groups.find(x => x.id === id);
+  const n = g ? state.servers.filter(s => s.group_id === id && s.enabled).length : 0;
+  if (!n) return toast('该组没有启用的服务器', 'err');
+  if (!confirm('确认对本组 ' + n + ' 台服务器执行平滑重载？\n\n平滑重载不会断开现有连接。')) return;
+  toast('正在重载本组 ' + n + ' 台 …');
+  try {
+    const r = await apiPost('/api/groups/' + id + '/reload', { graceful: true });
+    const okc = (r.results || []).filter(x => x.ok).length;
+    openModal('本组平滑重载结果', `<table><thead><tr><th>服务器</th><th>结果</th><th>详情</th></tr></thead><tbody>
+      ${(r.results || []).map(x => `<tr><td>${esc(x.server)}</td><td>${x.ok ? '<span class="tag ok">成功</span>' : '<span class="tag err">失败</span>'}</td><td style="color:var(--fg2)">${esc(x.message || '')}</td></tr>`).join('')}
+      </tbody></table>`, `<button class="btn" data-close>关闭</button>`);
+    toast(`重载完成：成功 ${okc}/${r.total}`, okc === r.total ? 'ok' : 'warn');
+    await loadAll(); render();
+  } catch (e) { toast(e.message, 'err'); }
 };
 
 window.testServer = async function (id) {

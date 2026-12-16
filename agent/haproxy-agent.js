@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.11.0';
+const AGENT_VERSION = '1.11.1';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -279,7 +279,11 @@ function checkSyntax(cfgPath) {
 
 function runCmd(cmd, timeoutMs) {
   return new Promise(resolve => {
-    execFile('/bin/sh', ['-c', cmd], { timeout: timeoutMs || 60000 }, (e, stdout, stderr) => {
+    // Linux/macOS 用 /bin/sh；Windows 用 cmd.exe（便于在 Windows 上做本地调试/自测）
+    const isWin = process.platform === 'win32';
+    const file = isWin ? process.env.COMSPEC || 'cmd.exe' : '/bin/sh';
+    const argv = isWin ? ['/c', cmd] : ['-c', cmd];
+    execFile(file, argv, { timeout: timeoutMs || 60000 }, (e, stdout, stderr) => {
       resolve({ ok: !e, output: ((stdout || '') + (stderr || '')).trim(), code: e ? (e.code == null ? 1 : e.code) : 0 });
     });
   });
@@ -324,6 +328,44 @@ async function reloadHaproxy(serviceName, customCmd) {
   return { ok: false, message: '未找到可用的 reload 方式（systemd / init.d / rc-service 均不可用）' };
 }
 
+
+/**
+ * 仅重载（graceful），不 restart。
+ * 与 reloadHaproxy 的区别：reloadHaproxy 在 reload 失败时会退化成 restart（断连接），
+ * 这里不允许退化，找不到 reload 能力就如实报错，由上层决定是否退回 USR2。
+ */
+async function reloadHaproxyGraceful(serviceName, customCmd) {
+  if (customCmd) {
+    const r = await runCmd(customCmd);
+    return { ok: r.ok, message: r.output || (r.ok ? '自定义 reload 命令执行成功' : '自定义 reload 命令执行失败') };
+  }
+  const svc = serviceName || 'haproxy';
+  try {
+    const hasSystemd = await runCmd('command -v systemctl >/dev/null 2>&1 && systemctl cat ' + svc + ' >/dev/null 2>&1 && echo yes', 10000);
+    if (hasSystemd.ok && hasSystemd.output.includes('yes')) {
+      const r = await runCmd('systemctl reload ' + svc + ' 2>&1');
+      if (r.ok) return { ok: true, message: 'systemctl reload ' + svc + ' 完成（平滑重载，不断开现有连接）' };
+      return { ok: false, message: 'systemctl reload 失败: ' + String(r.output || '').slice(0, 200) };
+    }
+  } catch { /* ignore */ }
+  try {
+    const hasInit = await runCmd('test -x /etc/init.d/' + svc + ' && echo yes', 5000);
+    if (hasInit.ok && hasInit.output.includes('yes')) {
+      const r = await runCmd('/etc/init.d/' + svc + ' reload 2>&1');
+      if (r.ok) return { ok: true, message: '/etc/init.d/' + svc + ' reload 完成（平滑重载）' };
+      return { ok: false, message: '/etc/init.d reload 失败: ' + String(r.output || '').slice(0, 200) };
+    }
+  } catch { /* ignore */ }
+  try {
+    const hasRcm = await runCmd('command -v rc-service >/dev/null 2>&1 && echo yes', 5000);
+    if (hasRcm.ok && hasRcm.output.includes('yes')) {
+      const r = await runCmd('rc-service ' + svc + ' reload 2>&1');
+      if (r.ok) return { ok: true, message: 'rc-service ' + svc + ' reload 完成（平滑重载）' };
+      return { ok: false, message: 'rc-service reload 失败: ' + String(r.output || '').slice(0, 200) };
+    }
+  } catch { /* ignore */ }
+  return { ok: false, message: '该服务不支持 reload（systemd / init.d / rc-service 均无 reload 能力）' };
+}
 
 /** 机器指纹：/etc/machine-id，用于面板侧识别「同一台机器重装」 */
 function detectMachineId() {
@@ -865,6 +907,41 @@ async function handleTask(task) {
     };
   }
 
+  if (kind === 'reload') {
+    // 平滑重载（graceful reload）：不中断现有连接。
+    // payload.graceful=false 时退化为普通 restart（会断连接）。
+    const svc = payload.service_name || detectServiceName();
+    const graceful = payload.graceful !== false;
+    let rr;
+    if (graceful) {
+      // 优先走 reload（systemctl reload / init.d reload / rc-service reload）
+      rr = await reloadHaproxyGraceful(svc, payload.reload_cmd || '');
+      if (!rr.ok) {
+        // reload 不可用时，退回 USR2（haproxy 自身的平滑重载信号）
+        const sig = await runCmd("kill -USR2 \$(cat /var/run/haproxy.pid 2>/dev/null) 2>&1 && echo signaled", 10000);
+        if (sig.ok && sig.output.includes('signaled')) {
+          rr = { ok: true, message: '已向 haproxy master 发送 USR2 信号（平滑重载）' };
+        } else {
+          rr = { ok: false, message: '平滑重载失败: ' + (rr.message || '无可用方式') };
+        }
+      }
+    } else {
+      rr = await reloadHaproxy(svc, payload.reload_cmd || '');
+    }
+    if (!rr.ok) throw new Error(rr.message || '重载失败');
+    // 重载后确认服务仍在运行
+    let state = '';
+    try { state = haproxyServiceActive(svc); } catch { /* ignore */ }
+    return {
+      reloaded: true,
+      graceful,
+      service_name: svc,
+      message: rr.message,
+      service_state: state,
+      ts: new Date().toISOString(),
+    };
+  }
+
   if (kind === 'probe_status') {
     // Read-only health probe: hostname / haproxy version / config path / syntax check / traffic stats.
     const cfgPath = payload.config_path || detectConfigPath();
@@ -1132,8 +1209,12 @@ async function main() {
         const hash = r.ok ? crypto.createHash('sha256').update(r.content).digest('hex').slice(0, 16) : '';
         let stats = null;
         try { stats = collectStats(); } catch (e) { stats = { ok: false, error: String(e && e.message || e) }; }
-        await request('POST', '/api/probe/poll', { probe_key: probeKey, heartbeat: true, config_hash: hash, stats })
-          .catch(() => {});
+        // 心跳带上本机 IP：IP 变化（换 IP / 重装 / 云厂商漂移）时面板能自动纠正
+        let hostIpNow = '';
+        try { hostIpNow = detectHostIp(); } catch { /* ignore */ }
+        await request('POST', '/api/probe/poll', {
+          probe_key: probeKey, heartbeat: true, config_hash: hash, stats, host_ip: hostIpNow,
+        }).catch(() => {});
       }
     } catch (e) {
       err('轮询失败:', e.message);

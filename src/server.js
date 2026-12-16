@@ -183,7 +183,8 @@ route('POST', '/api/probe/poll', async (req, res) => {
   const key = String(b.probe_key || '').trim();
   const server = probe.findByProbeKey(key);
   if (!server) return json(res, 401, { error: '探针凭据无效' });
-  const tasks = probe.poll(server.id);
+  // 心跳携带的 host_ip 用于 IP 自动纠正（换 IP / 云厂商漂移）
+  const tasks = probe.poll(server.id, b.host_ip);
   // 探针顺带上报流量统计（60 秒心跳一次）
   if (b.stats && typeof b.stats === 'object') {
     try { probe.saveStats(server.id, b.stats); } catch (e) { /* 统计失败不影响轮询 */ }
@@ -728,6 +729,59 @@ route('POST', '/api/servers/:id/upgrade-agent', async (req, res, p) => {
   }
 });
 
+route('POST', '/api/servers/:id/reload', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  const b = await readBody(req).catch(() => ({}));
+  const graceful = b.graceful !== false;
+  const mode = sync.modeOf(s);
+  try {
+    if (mode === 'probe') {
+      // 探针模式：下发 reload 任务给 agent 执行
+      if (!probe.isProbeOnline(s)) {
+        return json(res, 200, { ok: false, message: '探针离线，无法执行重载' });
+      }
+      const task = probe.createTask(s.id, 'reload', {
+        graceful,
+        service_name: s.service_name || '',
+        reload_cmd: s.reload_cmd || '',
+      });
+      const done = await probe.waitTask(task.id, Number(process.env.PROBE_RELOAD_TIMEOUT_MS || 60000));
+      if (!done) return json(res, 200, { ok: false, message: '探针未响应（可能离线）' });
+      if (done.status !== 'ok') {
+        sync.logSync({
+          serverId: s.id, serverName: s.name, groupId: s.group_id,
+          action: 'reload', status: 'error', message: done.error || '重载失败', changes: {},
+        });
+        return json(res, 200, { ok: false, message: done.error || '重载失败' });
+      }
+      const r = done.result || {};
+      sync.logSync({
+        serverId: s.id, serverName: s.name, groupId: s.group_id,
+        action: 'reload', status: 'ok',
+        message: (graceful ? '平滑重载: ' : '重载: ') + (r.message || '完成'), changes: {},
+      });
+      audit(req, 'server_reload', { targetType: 'server', targetName: s.name, detail: (graceful ? '平滑重载' : '重载') + ' ' + s.name });
+      return json(res, 200, { ok: true, message: r.message || '重载完成', graceful, service_state: r.service_state || '' });
+    }
+    // SSH 模式：直接远程执行 reload
+    const svc = s.service_name || 'haproxy';
+    const cmd = s.reload_cmd || ('systemctl reload ' + svc);
+    const out = await ssh.sshExec(s, cmd + ' 2>&1', { timeout: 60000 });
+    const okFlag = !!out.ok;
+    sync.logSync({
+      serverId: s.id, serverName: s.name, groupId: s.group_id,
+      action: 'reload', status: okFlag ? 'ok' : 'error',
+      message: (okFlag ? '重载完成: ' : '重载失败: ') + String(out.stdout || out.stderr || '').slice(0, 300), changes: {},
+    });
+    audit(req, 'server_reload', { targetType: 'server', targetName: s.name, detail: '重载 ' + s.name });
+    json(res, 200, { ok: okFlag, message: String(out.stdout || out.stderr || (okFlag ? '重载完成' : '重载失败')).slice(0, 500), graceful });
+  } catch (e) {
+    json(res, 200, { ok: false, message: String(e.message || e) });
+  }
+});
+
 route('POST', '/api/servers/:id/test', async (req, res, p) => {
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });
@@ -782,6 +836,36 @@ route('POST', '/api/groups/:id/sync', async (req, res, p) => {
   const b = await readBody(req).catch(() => ({}));
   try { json(res, 200, await sync.syncGroup(p.id, { dryRun: b.dryRun, reload: b.reload, skipUnchanged: b.skipUnchanged })); }
   catch (e) { json(res, 500, { error: String(e.message) }); }
+});
+
+route('POST', '/api/groups/:id/reload', async (req, res, p) => {
+  const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id);
+  if (!g) return json(res, 404, { error: 'not found' });
+  const b = await readBody(req).catch(() => ({}));
+  const graceful = b.graceful !== false;
+  const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? AND enabled = 1 ORDER BY name').all(p.id);
+  const results = [];
+  for (const s of servers) {
+    try {
+      const mode = sync.modeOf(s);
+      if (mode === 'probe') {
+        if (!probe.isProbeOnline(s)) { results.push({ id: s.id, server: s.name, ok: false, message: '探针离线' }); continue; }
+        const task = probe.createTask(s.id, 'reload', { graceful, service_name: s.service_name || '', reload_cmd: s.reload_cmd || '' });
+        const done = await probe.waitTask(task.id, Number(process.env.PROBE_RELOAD_TIMEOUT_MS || 60000));
+        results.push({
+          id: s.id, server: s.name,
+          ok: !!(done && done.status === 'ok'),
+          message: done ? (done.result?.message || done.error || '') : '探针未响应',
+        });
+      } else {
+        const svc = s.service_name || 'haproxy';
+        const out = await ssh.sshExec(s, (s.reload_cmd || ('systemctl reload ' + svc)) + ' 2>&1', { timeout: 60000 });
+        results.push({ id: s.id, server: s.name, ok: !!out.ok, message: String(out.stdout || out.stderr || '').slice(0, 200) });
+      }
+    } catch (e) { results.push({ id: s.id, server: s.name, ok: false, message: String(e.message) }); }
+  }
+  audit(req, 'group_reload', { targetType: 'group', targetId: g.id, targetName: g.name, detail: '平滑重载本组 ' + results.length + ' 台' });
+  json(res, 200, { ok: true, total: results.length, results });
 });
 
 route('POST', '/api/sync-all', async (req, res) => {
@@ -1008,6 +1092,31 @@ route('POST', '/api/servers/batch', async (req, res) => {
       catch (e) { results.push({ id: s.id, server: s.name, ok: false, error: String(e.message) }); }
     }
     audit(req, 'batch_sync', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量同步 ' + servers.length + ' 台' });
+    return json(res, 200, { ok: true, action, total: results.length, results });
+  }
+
+  if (action === 'reload') {
+    const results = [];
+    for (const s of servers) {
+      try {
+        const mode = sync.modeOf(s);
+        if (mode === 'probe') {
+          if (!probe.isProbeOnline(s)) { results.push({ id: s.id, server: s.name, ok: false, message: '探针离线' }); continue; }
+          const task = probe.createTask(s.id, 'reload', { graceful: true, service_name: s.service_name || '', reload_cmd: s.reload_cmd || '' });
+          const done = await probe.waitTask(task.id, Number(process.env.PROBE_RELOAD_TIMEOUT_MS || 60000));
+          results.push({
+            id: s.id, server: s.name,
+            ok: !!(done && done.status === 'ok'),
+            message: done ? (done.result?.message || done.error || '') : '探针未响应',
+          });
+        } else {
+          const svc = s.service_name || 'haproxy';
+          const out = await ssh.sshExec(s, (s.reload_cmd || ('systemctl reload ' + svc)) + ' 2>&1', { timeout: 60000 });
+          results.push({ id: s.id, server: s.name, ok: !!out.ok, message: String(out.stdout || out.stderr || '').slice(0, 200) });
+        }
+      } catch (e) { results.push({ id: s.id, server: s.name, ok: false, message: String(e.message) }); }
+    }
+    audit(req, 'batch_reload', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量平滑重载 ' + servers.length + ' 台' });
     return json(res, 200, { ok: true, action, total: results.length, results });
   }
 
