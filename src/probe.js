@@ -161,13 +161,26 @@ function register({ install_token, group_token, probe_key, hostname, platform, a
   if (effectiveHostIp) {
     // 探针自管机器：以 agent 上报的 IP 为准（重装/换 IP 后可自动纠正）
     const isProbeMode = (server.management_mode || 'probe') === 'probe';
+    const prevHost = server.host || '';
+    let changed = false;
     if (consumed && consumed.viaGroup) {
       db.prepare('UPDATE servers SET host = ? WHERE id = ? AND (host IS NULL OR host = ? OR auto_managed = 1)')
         .run(String(effectiveHostIp), server.id, '');
+      changed = String(prevHost) !== String(effectiveHostIp);
     } else if (isProbeMode) {
       // 探针模式下 host 仅代表本机地址（探针不走 SSH），以 agent 上报值为准
       db.prepare('UPDATE servers SET host = ?, updated_at = ? WHERE id = ? AND management_mode = \'probe\'')
         .run(String(effectiveHostIp), now(), server.id);
+      changed = String(prevHost) !== String(effectiveHostIp);
+    }
+    // 记录 IP 变化（agent 重装/换 IP 后回溯用）
+    if (changed) {
+      console.log('[probe] 注册时 IP 变化：' + server.id + ' ' + (prevHost || '(空)') + ' -> ' + effectiveHostIp);
+      try {
+        db.prepare('INSERT INTO sync_logs (server_id,server_name,group_id,action,status,message,changes,created_at) VALUES (?,?,?,?,?,?,?,?)')
+          .run(server.id, server.name || '', server.group_id || '', 'ip-change', 'ok',
+            'IP 自动更新: ' + (prevHost || '(空)') + ' -> ' + effectiveHostIp, '{}', now());
+      } catch (e) { /* 审计写入失败不影响注册 */ }
     }
   }
 
