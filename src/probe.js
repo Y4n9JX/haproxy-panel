@@ -257,8 +257,10 @@ function createTask(serverId, kind, payload = {}) {
  * 返回待执行任务列表，并顺带把超时的任务标记为 timeout。
  */
 function poll(serverId) {
-  // 超时清理
-  const stale = db.prepare("SELECT * FROM probe_tasks WHERE status = 'pending' AND server_id = ? AND created_at < ?")
+  // 超时清理：pending 与 running 都要处理。
+  // running 是 agent 已领取但执行中；若 agent 中途掉线，任务会永远卡在 running，
+  // 导致面板侧 waitTask 一直等到超时，必须一并按 created_at 判定过期。
+  const stale = db.prepare("SELECT * FROM probe_tasks WHERE status IN ('pending','running') AND server_id = ? AND created_at < ?")
     .all(serverId, new Date(Date.now() - TASK_TIMEOUT_MS).toISOString());
   for (const t of stale) {
     db.prepare("UPDATE probe_tasks SET status = 'timeout', error = ?, updated_at = ? WHERE id = ?")
@@ -412,6 +414,21 @@ async function waitTask(taskId, timeoutMs = TASK_TIMEOUT_MS) {
     await new Promise(r => setTimeout(r, 700));
   }
   return getTask(taskId);
+}
+
+/**
+ * 探针在线判定：agent_status 必须为 online，且 last_seen 在心跳容忍窗口内。
+ * agent 每 5 秒轮询一次，正常应 15~60 秒内有心跳；超时即视为离线。
+ * 只看 agent_status 会让已掉线数小时的机器仍显示"在线"。
+ */
+const OFFLINE_AFTER_MS = Number(process.env.PROBE_OFFLINE_AFTER_MS || 3 * 60 * 1000);
+function isProbeOnline(row) {
+  if (!row) return false;
+  if (row.agent_status !== 'online') return false;
+  if (!row.last_seen) return false;
+  const t = Date.parse(row.last_seen);
+  if (Number.isNaN(t)) return false;
+  return Date.now() - t <= OFFLINE_AFTER_MS;
 }
 
 /** 某服务器当前是否有正在执行的任务 */
@@ -571,6 +588,7 @@ function consumeGroupToken(token, meta = {}) {
 module.exports = {
   ensureProbeKey, findByProbeKey, register, createTask, poll,
   completeTask, getTask, waitTask, pendingTask, logSync, TASK_TIMEOUT_MS,
+  isProbeOnline, OFFLINE_AFTER_MS,
   createInstallToken, consumeInstallToken, listInstallTokens, hashToken,
   INSTALL_TOKEN_TTL_MINUTES,
   createGroupToken, listGroupTokens, revokeGroupToken, consumeGroupToken,

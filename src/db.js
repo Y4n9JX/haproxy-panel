@@ -315,6 +315,21 @@ const parseJson = (s, fb) => { try { return JSON.parse(s || ''); } catch { retur
 function rowToGroup(r) {
   return { ...r, vars: parseJson(r.vars, {}), sync_interval: r.sync_interval | 0, auto_sync: !!r.auto_sync };
 }
+/**
+ * 探针在线判定（与 src/probe.js 保持一致的规则）。
+ * agent 每 5 秒轮询一次，超过容忍窗口没有心跳即视为离线。
+ * 注意：这里不 require probe.js，避免 db <-> probe 循环依赖。
+ */
+const OFFLINE_AFTER_MS = Number(process.env.PROBE_OFFLINE_AFTER_MS || 3 * 60 * 1000);
+function isProbeOnline(row) {
+  if (!row) return false;
+  if (row.agent_status !== 'online') return false;
+  if (!row.last_seen) return false;
+  const t = Date.parse(row.last_seen);
+  if (Number.isNaN(t)) return false;
+  return Date.now() - t <= OFFLINE_AFTER_MS;
+}
+
 function rowToServer(r) {
   // probe_key 是探针凭据，任何情况下都不外泄
   const { password_enc, probe_key, last_config, ...rest } = r;
@@ -330,6 +345,9 @@ function rowToServer(r) {
     has_last_config: !!String(last_config || '').trim(),
     last_config_at: r.last_config_at || null,
     last_seen: r.last_seen || null,
+    // 在线状态按心跳新鲜度判定，避免离线机器仍显示"在线"
+    online: isProbeOnline(r),
+    offline_after_ms: OFFLINE_AFTER_MS,
     // 流量统计（最近一次探针上报）
     stats: parseJson(r.stats_json, null),
     stats_at: r.stats_at || null,
@@ -340,7 +358,7 @@ function publicUser(u) {
 }
 
 module.exports = {
-  db, uid, now, rowToGroup, rowToServer, encryptSecret, decryptSecret, parseJson, DATA_DIR,
+  db, uid, now, rowToGroup, rowToServer, isProbeOnline, OFFLINE_AFTER_MS, encryptSecret, decryptSecret, parseJson, DATA_DIR,
   hashPassword, verifyPassword, createUser, getUser, getUserByName, listUsers,
   setUserPassword, deleteUser, countAdmins, createSession, getSessionUser, deleteSession,
   purgeSessions, publicUser,

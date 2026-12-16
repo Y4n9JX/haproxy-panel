@@ -117,9 +117,11 @@ function serverAddr(s) {
 
 /** Agent 在线状态标签 */
 function agentTag(s) {
-  const online = s.agent_status === 'online';
+  // 后端已按心跳新鲜度算出 online；这里只做兼容兜底（旧接口无该字段时才看 agent_status）
+  const online = s.online !== undefined ? !!s.online : s.agent_status === 'online';
   const seen = s.last_seen ? fmtTime(s.last_seen) : '从未上线';
   if (online) return '<span class="tag ok">在线</span> <span class="hint" style="margin-left:4px">最后在线 ' + seen + '</span>';
+  if (s.agent_status === 'online') return '<span class="tag err">离线</span> <span class="hint" style="margin-left:4px">最后在线 ' + seen + '</span>';
   if (s.agent_status === 'offline') return '<span class="tag err">离线</span> <span class="hint" style="margin-left:4px">最后在线 ' + seen + '</span>';
   if (s.has_last_config) return '<span class="tag warn">已读取配置</span> <span class="hint" style="margin-left:4px">Agent 未在线 · ' + seen + '</span>';
   return '<span class="tag">未安装</span>';
@@ -355,7 +357,7 @@ function groupSummary(ss) {
     const st = s.stats || {};
     inB += Number(st.in_bytes || 0); outB += Number(st.out_bytes || 0);
     bIn += Number(st.backend_in_bytes || 0); bOut += Number(st.backend_out_bytes || 0);
-    if (s.agent_status === 'online') online++;
+    if (s.online !== undefined ? !!s.online : s.agent_status === 'online') online++;
     up += Number(st.srv_up || 0); down += Number(st.srv_down || 0); total += Number(st.srv_total || 0);
   });
   return { inB, outB, bIn, bOut, online, up, down, total, count: ss.length };

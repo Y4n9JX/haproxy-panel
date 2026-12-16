@@ -195,12 +195,13 @@ async function probeCheckRemote(serverId, opts = {}) {
   const rendered = renderConfig(group, server);
   const local = rendered.content;
 
-  // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）
+  // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）。
+  // 默认不在「差异」这类只读操作里触发安装，避免只读操作产生副作用。
   let ensureMsg = '';
-  if (opts.ensureHaproxy !== false) {
+  if (opts.ensureHaproxy === true) {
     try {
       const t = probe.createTask(server.id, 'ensure_haproxy', {});
-      const d = await probe.waitTask(t.id, 10 * 60 * 1000);
+      const d = await probe.waitTask(t.id, Number(process.env.PROBE_ENSURE_TIMEOUT_MS || 10 * 60 * 1000));
       if (d && d.status === 'ok' && d.result) {
         ensureMsg = d.result.message || '';
         if (d.result.newly_installed) ensureMsg = '已自动安装 haproxy: ' + ensureMsg;
@@ -216,7 +217,7 @@ async function probeCheckRemote(serverId, opts = {}) {
     });
   }
 
-  const rr = await probeReadConfig(server);
+  const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
   const remote = typeof rr.content === 'string' ? rr.content : (server.last_config || '');
   const diff = diffSummary(remote || '', local);
   return {
@@ -239,7 +240,7 @@ async function probeSyncServer(server, group, opts = {}) {
   const local = rendered.content;
   const dryRun = !!opts.dryRun;
 
-  const rr = await probeReadConfig(server);
+  const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
   const remote = typeof rr.content === 'string' ? rr.content : (server.last_config || '');
   const diff = diffSummary(remote || '', local);
 
@@ -268,7 +269,7 @@ async function probeSyncServer(server, group, opts = {}) {
     reload_cmd: server.reload_cmd || '',
     service_name: server.service_name || 'haproxy',
   });
-  const done = await probe.waitTask(task.id);
+  const done = await probe.waitTask(task.id, Number(process.env.PROBE_APPLY_TIMEOUT_MS || 10 * 60 * 1000));
   if (!done) throw new Error('探针任务超时未回传');
   if (done.status !== 'ok') {
     const msg = done.error || '探针执行失败';
