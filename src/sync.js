@@ -232,6 +232,46 @@ async function probeTestServer(server, timeoutMs) {
 }
 
 /**
+ * 探针通道的「确保 haproxy 已安装」准备步骤。
+ *
+ * 设计要点（避免踩坑）：
+ *  - 探针离线（agent_status 非 online 或心跳超时）时直接跳过，
+ *    不能干等：否则一台掉线机器会把整个分组的自动同步拖住整个超时窗口。
+ *  - 等待窗口必须短。agent 正常 5 秒轮询一次，给 30 秒足够；
+ *    超时按「跳过」处理而不是「失败」，不让环境检查阻断真正的配置同步。
+ */
+async function probeEnsureHaproxy(server, opts = {}) {
+  let ensureMsg = '';
+  try {
+    if (!probe.isProbeOnline(server)) {
+      ensureMsg = '探针离线，跳过 haproxy 环境检查';
+    } else {
+      const t = probe.createTask(server.id, 'ensure_haproxy', {});
+      const timeout = Number(process.env.PROBE_ENSURE_TIMEOUT_MS || 30 * 1000);
+      const d = await probe.waitTask(t.id, timeout);
+      if (d && d.status === 'ok' && d.result) {
+        ensureMsg = d.result.message || '';
+        if (d.result.newly_installed) ensureMsg = '已自动安装 haproxy: ' + ensureMsg;
+      } else if (d && d.status === 'error') {
+        ensureMsg = 'haproxy 环境检查失败: ' + (d.error || '');
+      } else if (d && d.status === 'timeout') {
+        // 超时任务标记掉，避免残留 pending 影响后续
+        ensureMsg = 'haproxy 环境检查超时（agent 未响应），继续同步';
+      } else {
+        ensureMsg = 'haproxy 环境检查未完成，继续同步';
+      }
+    }
+    if (ensureMsg) logSync({
+      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: opts.groupName,
+      action: 'ensure-haproxy', status: 'ok', message: ensureMsg, changes: {},
+    });
+  } catch (e) {
+    ensureMsg = 'haproxy 环境检查异常: ' + e.message;
+  }
+  return ensureMsg;
+}
+
+/**
  * 探针通道的差异检查：拉取当前配置 + 语法校验。
  */
 async function probeCheckRemote(serverId, opts = {}) {
@@ -245,22 +285,7 @@ async function probeCheckRemote(serverId, opts = {}) {
   // 默认不在「差异」这类只读操作里触发安装，避免只读操作产生副作用。
   let ensureMsg = '';
   if (opts.ensureHaproxy === true) {
-    try {
-      const t = probe.createTask(server.id, 'ensure_haproxy', {});
-      const d = await probe.waitTask(t.id, Number(process.env.PROBE_ENSURE_TIMEOUT_MS || 10 * 60 * 1000));
-      if (d && d.status === 'ok' && d.result) {
-        ensureMsg = d.result.message || '';
-        if (d.result.newly_installed) ensureMsg = '已自动安装 haproxy: ' + ensureMsg;
-      } else if (d && d.status === 'error') {
-        ensureMsg = 'haproxy 环境检查失败: ' + (d.error || '');
-      }
-    } catch (e) {
-      ensureMsg = 'haproxy 环境检查异常: ' + e.message;
-    }
-    if (ensureMsg) logSync({
-      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
-      action: 'ensure-haproxy', status: 'ok', message: ensureMsg, changes: {},
-    });
+    ensureMsg = await probeEnsureHaproxy(server, { groupName: group?.name });
   }
 
   const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
@@ -285,6 +310,12 @@ async function probeSyncServer(server, group, opts = {}) {
   const rendered = renderConfig(group, server);
   const local = rendered.content;
   const dryRun = !!opts.dryRun;
+  // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）。
+  // 与 SSH 模式保持一致：默认开启，ensureHaproxy===false 时跳过。
+  let ensureMsg = '';
+  if (opts.ensureHaproxy !== false) {
+    ensureMsg = await probeEnsureHaproxy(server, { groupName: group?.name });
+  }
 
   const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
   const remote = typeof rr.content === 'string' ? rr.content : (server.last_config || '');

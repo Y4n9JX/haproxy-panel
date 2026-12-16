@@ -206,6 +206,30 @@ async function waitReady() {
     /* ---------- 10. 自动同步调度器被真实启动 ---------- */
     ok(/\[scheduler\] 已启动/.test(serverLog), '调度器已启动（自动同步/去抖/告警）', serverLog.slice(-300));
 
+    /* ---------- 11. 调度器周期与相位（回归：首触发延迟 + 周期精确） ---------- */
+    {
+      const sch = require(path.join(ROOT, 'src/scheduler.js'));
+      // 周期必须精确等于设定间隔（相位偏移不得拉长/缩短周期）
+      let t = 1700000000000;
+      const gaps = [];
+      for (let i = 0; i < 5; i++) { const nt = sch.nextRunAt('test-group', 15, t); gaps.push(nt - t); t = nt; }
+      const bad = gaps.slice(1).filter(g => Math.abs(g - 15 * 60 * 1000) > 1000);
+      ok(bad.length === 0, '调度周期精确等于设定间隔（15 分钟）', gaps);
+      // 严格递增，绝不返回过去的时间
+      t = 1700000000000;
+      let mono = true;
+      for (let i = 0; i < 10; i++) { const nt = sch.nextRunAt('test-group', 15, t); if (nt <= t) mono = false; t = nt; }
+      ok(mono, 'nextRunAt 返回的时间严格递增');
+      // 不同分组相位应错开，避免同时打满
+      const firsts = ['g-a','g-b','g-c','g-d','g-e','g-f'].map(g => sch.nextRunAt(g, 15, 1700000000000));
+      const uniq = new Set(firsts).size;
+      ok(uniq >= 3, '不同分组的调度相位已错开', uniq);
+      // 相位偏移必须落在 [0, span) 内
+      const span = 15 * 60 * 1000;
+      const phOk = ['g-a','g-b','g-c'].every(g => { const o = sch.groupPhaseOffset(g, span); return o >= 0 && o < span; });
+      ok(phOk, '相位偏移落在 [0, span) 区间内');
+    }
+
     console.log('\n== 失败数: ' + failures);
   } catch (e) {
     failures++;

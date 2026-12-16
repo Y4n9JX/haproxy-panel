@@ -28,15 +28,55 @@ function groupIntervalMinutes(group) {
   return Math.max(1, mins);
 }
 
-/** 首次调度时给分组安排下次执行时间（错开各组，避免同时打满） */
+/**
+ * 首次调度时给分组安排下次执行时间。
+ *
+ * 关键点：首次不能随机错峰整个间隔，否则「刚打开自动同步」的分组
+ * 最长要等满一个间隔才会跑第一次，用户会以为功能没生效。
+ * 这里首次固定在 5~30 秒内触发；错峰改由后续轮次的「相位偏移」实现。
+ */
+const FIRST_DELAY_MIN_MS = 5000;
+const FIRST_DELAY_MAX_MS = 30000;
+
+/**
+ * 分组相位：把 [0, span) 均分成 N 个槽位，用哈希把分组稳定地映射到某个槽位。
+ * 槽位比纯取模更均匀，不同组不会挤在一起。
+ */
+function groupPhaseOffset(groupId, span) {
+  if (!span || span <= 0) return 0;
+  const SLOTS = 60; // 最多 60 个槽位，超过 15 分钟间隔也能保证 15 秒以上间隔
+  let h = 2166136261;
+  const s = String(groupId);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const slot = h % SLOTS;
+  return Math.floor((slot / SLOTS) * span);
+}
+
+/**
+ * 下一次执行时间：周期严格等于 mins 分钟。
+ * 做法：把时间轴按 span 对齐成「槽位边界」，
+ * 每个分组在同一组边界里再偏移自己的相位槽，从而既周期精确又彼此错开。
+ */
+function nextRunAt(groupId, mins, fromTs) {
+  const span = Math.max(1000, Math.round(mins * 60 * 1000));
+  const phase = groupPhaseOffset(groupId, span);
+  let k = Math.floor((fromTs - phase) / span) + 1;
+  let at = phase + k * span;
+  // 保证严格大于 fromTs（浮点取整可能落到边界上）
+  while (at <= fromTs) { k++; at = phase + k * span; }
+  return at;
+}
+
 function ensureScheduled(group) {
   const id = group.id;
   if (groupNextRun.has(id)) return groupNextRun.get(id);
   const mins = groupIntervalMinutes(group);
   if (!mins) return 0;
-  // 错峰：在 0~mins 分钟内随机偏移
-  const offset = Math.floor(Math.random() * mins * 60 * 1000);
-  const at = Date.now() + offset;
+  // 首次尽快触发（5~30 秒内）：不能让刚打开自动同步的分组干等一个完整周期
+  const at = Date.now() + FIRST_DELAY_MIN_MS + Math.floor(Math.random() * (FIRST_DELAY_MAX_MS - FIRST_DELAY_MIN_MS));
   groupNextRun.set(id, at);
   return at;
 }
@@ -52,9 +92,9 @@ async function runAutoSync() {
     const at = ensureScheduled(g);
     if (!at) continue;
     if (nowTs < at) continue;
-    // 重新安排下一次（无论本次成功与否）
+    // 重新安排下一次（无论本次成功与否）：间隔 + 该组的稳定相位偏移，避免所有组同时打满
     const mins = groupIntervalMinutes(g);
-    groupNextRun.set(g.id, nowTs + mins * 60 * 1000);
+    groupNextRun.set(g.id, nextRunAt(g.id, mins, nowTs));
     const servers = db.prepare('SELECT COUNT(*) c FROM servers WHERE group_id = ? AND enabled = 1').get(g.id).c;
     if (!servers) continue;
     try {
@@ -223,7 +263,7 @@ function start() {
 }
 
 module.exports = {
-  start, tick, runAutoSync, updateHealth, getHealth, forceDue, TICK_MS,
+  nextRunAt, groupPhaseOffset, start, tick, runAutoSync, updateHealth, getHealth, forceDue, TICK_MS,
   checkOfflineAlerts, checkBackendAlerts, groupIntervalMinutes,
   DOWN_STREAK_THRESHOLD, UP_STREAK_THRESHOLD,
 };
