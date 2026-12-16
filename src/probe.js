@@ -253,19 +253,30 @@ function createTask(serverId, kind, payload = {}) {
 }
 
 /**
- * agent 领取任务。
- * 返回待执行任务列表，并顺带把超时的任务标记为 timeout。
+ * 全局清理超时任务：把过期且仍处于 pending/running 的任务标记为 timeout。
+ * 与具体服务器无关，任何一次 agent 轮询或面板侧调用都会触发。
  */
-function poll(serverId) {
-  // 超时清理：pending 与 running 都要处理。
-  // running 是 agent 已领取但执行中；若 agent 中途掉线，任务会永远卡在 running，
-  // 导致面板侧 waitTask 一直等到超时，必须一并按 created_at 判定过期。
-  const stale = db.prepare("SELECT * FROM probe_tasks WHERE status IN ('pending','running') AND server_id = ? AND created_at < ?")
-    .all(serverId, new Date(Date.now() - TASK_TIMEOUT_MS).toISOString());
+function cleanupStaleTasks() {
+  const stale = db.prepare("SELECT * FROM probe_tasks WHERE status IN ('pending','running') AND created_at < ?")
+    .all(new Date(Date.now() - TASK_TIMEOUT_MS).toISOString());
   for (const t of stale) {
     db.prepare("UPDATE probe_tasks SET status = 'timeout', error = ?, updated_at = ? WHERE id = ?")
       .run('任务超时未回传', now(), t.id);
   }
+  return stale.length;
+}
+
+/**
+ * agent 领取任务。
+ * 返回待执行任务列表，并顺带把超时的任务标记为 timeout。
+ */
+function poll(serverId) {
+  // 超时清理（全局，不限于当前服务器）。
+  // pending 与 running 都要处理：running 是 agent 已领取但执行中，若 agent 中途掉线，
+  // 任务会永远卡在 running，导致面板侧 waitTask 一直等到超时。
+  // 之前只在「该服务器的 agent 来轮询时」才清理，agent 再也不上线就永远不清理，
+  // 会堆积大量僵尸 pending/running 任务，这里改成全局清理。
+  cleanupStaleTasks();
 
   const tasks = db.prepare("SELECT * FROM probe_tasks WHERE server_id = ? AND status = 'pending' ORDER BY created_at LIMIT 5")
     .all(serverId);
@@ -587,7 +598,7 @@ function consumeGroupToken(token, meta = {}) {
 
 module.exports = {
   ensureProbeKey, findByProbeKey, register, createTask, poll,
-  completeTask, getTask, waitTask, pendingTask, logSync, TASK_TIMEOUT_MS,
+  completeTask, getTask, waitTask, pendingTask, logSync, TASK_TIMEOUT_MS, cleanupStaleTasks,
   isProbeOnline, OFFLINE_AFTER_MS,
   createInstallToken, consumeInstallToken, listInstallTokens, hashToken,
   INSTALL_TOKEN_TTL_MINUTES,

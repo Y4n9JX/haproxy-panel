@@ -850,6 +850,12 @@ function bootstrap() {
   }
   purgeSessions();
   setInterval(purgeSessions, 3600 * 1000).unref();
+  // 定期清理超时的探针任务：agent 掉线后其遗留的 pending/running 任务
+  // 不会被任何 agent 轮询触发清理，这里由面板侧兜底。
+  try { probe.cleanupStaleTasks(); } catch (e) { /* 忽略 */ }
+  setInterval(() => {
+    try { probe.cleanupStaleTasks(); } catch (e) { /* 忽略 */ }
+  }, 60 * 1000).unref();
 }
 
 bootstrap();
