@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.10.1';
+const AGENT_VERSION = '1.10.2';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
 const DEFAULT_CONFIG_PATHS = [
@@ -154,7 +154,7 @@ function requestOnce(method, urlPath, bodyObj, extraHeaders) {
         path: u.pathname + u.search,
         method,
         headers,
-        timeout: 30000,
+        timeout: 60000,
         rejectUnauthorized: false,
         agent: isHttps ? HTTPS_AGENT : HTTP_AGENT,
       },
@@ -1061,17 +1061,13 @@ async function main() {
       const tasks = await request('POST', '/api/probe/poll', { probe_key: probeKey });
       const list = Array.isArray(tasks) ? tasks : (tasks && tasks.tasks) || [];
       for (const t of list) {
+        let payload = null;
         try {
           const result = await handleTask(t);
-          await request('POST', '/api/probe/task/' + encodeURIComponent(t.id) + '/complete', {
-            probe_key: probeKey,
-            status: 'ok',
-            result,
-          });
-          log('任务完成: ' + t.kind + ' (' + t.id + ')');
+          payload = { probe_key: probeKey, status: 'ok', result };
         } catch (e) {
           err('任务失败: ' + t.kind + ' (' + t.id + '): ' + e.message);
-          await request('POST', '/api/probe/task/' + encodeURIComponent(t.id) + '/complete', {
+          payload = {
             probe_key: probeKey,
             status: 'error',
             error: e.message,
@@ -1080,7 +1076,25 @@ async function main() {
               rollback_message: e.rollbackMessage || '',
               syntax_output: e.syntaxOutput || '',
             },
-          }).catch(() => {});
+          };
+        }
+        // 回传结果必须独立重试：网络抖动导致回传失败时，任务会在面板侧永久卡在
+        // running，直到面板超时清理，用户表现为"偶尔点差异报探针未响应"。
+        // 这里做多轮退避重试，且不再让回传异常冒泡打断本轮其它任务的处理。
+        const completePath = '/api/probe/task/' + encodeURIComponent(t.id) + '/complete';
+        let delivered = false;
+        for (let round = 1; round <= 4 && !delivered; round++) {
+          try {
+            await request('POST', completePath, payload);
+            delivered = true;
+            log('任务完成: ' + t.kind + ' (' + t.id + ')');
+          } catch (e2) {
+            err('任务结果回传失败(' + round + '/4): ' + t.kind + ' (' + t.id + '): ' + e2.message);
+            await sleep(2000 * round);
+          }
+        }
+        if (!delivered) {
+          err('任务结果最终未能回传，放弃: ' + t.kind + ' (' + t.id + ')；面板将在超时后标记该任务为 timeout');
         }
       }
       // 每 60 秒做一次轻量心跳（带当前配置指纹，便于面板判断新鲜度）
