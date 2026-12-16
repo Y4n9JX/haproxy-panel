@@ -295,11 +295,12 @@ if ! grep -q "hap-cli" "$INSTALL_DIR/hap.js" 2>/dev/null; then
 fi
 if grep -q "hap-cli" "$INSTALL_DIR/hap.js" 2>/dev/null; then
   chmod 755 "$INSTALL_DIR/hap.js"
-  cat > /usr/local/bin/hap <<HAPWRAP
+  cat > /usr/local/bin/hap <<'HAPWRAP'
 #!/bin/sh
 # HAProxy Panel Agent 管理命令
-exec /usr/bin/env node $INSTALL_DIR/hap.js "$@"
+exec /usr/bin/env node __HAP_JS__ "$@"
 HAPWRAP
+  sed -i "s#__HAP_JS__#$INSTALL_DIR/hap.js#" /usr/local/bin/hap
   chmod 755 /usr/local/bin/hap
   log "已安装管理命令: hap (status | update | uninstall)"
 else
