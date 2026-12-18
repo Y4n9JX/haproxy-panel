@@ -70,7 +70,7 @@ function clientIp(req) {
  *   3) 轮询兜底：SSE 断了退回 30 秒轮询。
  */
 let dataRevision = 0;
-const sseClients = new Set();
+const sseClients = new Map();
 let lastChangeReason = '';
 let lastChangeAt = '';
 
@@ -85,7 +85,7 @@ function notifyChange(reason) {
 function broadcastSse() {
   const payload = 'event: change\n' +
     'data: ' + JSON.stringify({ rev: dataRevision, reason: lastChangeReason, at: lastChangeAt }) + '\n\n';
-  for (const c of Array.from(sseClients)) {
+  for (const c of Array.from(sseClients.values())) {
     try { c.res.write(payload); } catch { sseClients.delete(c); }
   }
 }
@@ -232,16 +232,29 @@ route('POST', '/api/probe/task/:id/complete', async (req, res, p) => {
 });
 
 // ---- auth ----
+/* 登录失败计数：连续失败 N 次锁定 IP 一段时间，防暴力破解 */
+const loginAttempts = new Map();
+const MAX_LOGIN_FAILS = 5;
+const LOGIN_LOCK_MS = 5 * 60 * 1000;
+
 route('POST', '/api/auth/login', async (req, res) => {
   const b = await readBody(req);
   const username = String(b.username || '').trim();
   const password = String(b.password || '');
+  const ip = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  const lock = loginAttempts.get(ip);
+  if (lock && lock.until > Date.now()) {
+    return json(res, 429, { error: '登录失败次数过多，请 ' + Math.ceil((lock.until - Date.now()) / 1000) + ' 秒后重试' });
+  }
   if (!username || !password) return json(res, 400, { error: '用户名和密码不能为空' });
   const u = getUserByName(username);
   if (!u || !u.enabled || !verifyPassword(password, u.password_hash)) {
+    const fails = (lock ? lock.count : 0) + 1;
+    if (fails >= MAX_LOGIN_FAILS) loginAttempts.set(ip, { count: 0, until: Date.now() + LOGIN_LOCK_MS });
+    else loginAttempts.set(ip, { count: fails, until: 0 });
     return json(res, 401, { error: '用户名或密码错误' });
   }
-  const ip = req.socket.remoteAddress || '';
+  loginAttempts.delete(ip);
   const sess = createSession(u.id, ip, req.headers['user-agent'] || '', SESSION_TTL_HOURS);
   alert.audit(req, 'login', { user: u, targetType: 'user', targetId: u.id, targetName: u.username, detail: '登录成功' });
   setSessionCookie(res, sess.token, SESSION_TTL_HOURS * 3600);
@@ -490,9 +503,9 @@ route('GET', '/api/events/stream', (req, res, p, url) => {
   });
   res.write('retry: 5000\n\n');
   res.write('event: hello\ndata: ' + JSON.stringify({ rev: dataRevision }) + '\n\n');
-  sseClients.add({ res });
+  sseClients.set(req, res);
   const keep = setInterval(() => { try { res.write(': ping\n\n'); } catch { clearInterval(keep); } }, 25000);
-  const drop = () => { clearInterval(keep); sseClients.delete({ res }); try { res.end(); } catch { /* ignore */ } };
+  const drop = () => { clearInterval(keep); sseClients.delete(req); try { res.end(); } catch { /* ignore */ } };
   req.on('close', drop);
   req.on('error', drop);
 });
@@ -1390,7 +1403,7 @@ const server = http.createServer(async (req, res) => {
         if (!res.headersSent) json(res, 500, { error: String(e.message || e) });
       }
       if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
-        if (r.pattern !== '/api/probe/poll') notifyChange();
+        if (r.pattern !== '/api/probe/poll' && r.pattern !== '/api/servers/inspect') notifyChange();
       }
       return;
     }
