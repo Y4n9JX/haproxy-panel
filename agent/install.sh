@@ -17,6 +17,9 @@
 #   --state <dir>     Agent 状态目录，默认 /etc/haproxy-panel
 #   --config-path <p> 指定 haproxy 配置文件路径（默认自动探测）
 #   --service-name <n> reload 时的 haproxy 服务名，默认由 Agent 自动探测
+#   --agent-version <tag|sha>
+#                        锁定 agent 版本（如 1.12.0 的 tag 或 commit sha）；
+#                        不填则拉 main 最新版本。批量装机时建议锁定，保证版本一致。
 #   --force           覆盖已安装版本
 #   --install-haproxy  强制安装 haproxy（默认：未检测到时询问是否安装）
 #   --skip-haproxy     跳过 haproxy 安装引导
@@ -55,6 +58,9 @@ AGENT_URL=""
 # 关键：在 "curl -fsSL <url> | bash -s -- ..." 这种管道场景下，$0 是 "bash" 而不是脚本 URL，
 # 直接 echo "$0" 会打印出 "curl -fsSL bash | ..." 这种坏命令，用户照抄必然失败。
 # 因此这里用固定的 raw 地址；只有在用户显式指定了本地文件时才回退到 $0。
+# 可选：锁定 agent 版本（tag 或 commit sha）。为空则始终拉 main 最新版本。
+# 用途：批量装机时统一版本，避免 CDN 缓存导致不同机器装到不同版本。
+AGENT_PIN="${AGENT_PIN:-}"
 SELF_URL="https://raw.githubusercontent.com/$AGENT_REPO/main/agent/install.sh"
 case "${BASH_SOURCE[0]:-$0}" in
   /*|./*|../*) SELF_URL="${BASH_SOURCE[0]:-$0}" ;;
@@ -69,6 +75,7 @@ while [ $# -gt 0 ]; do
     --state) STATE_DIR="${2:-}"; shift 2 ;;
     --config-path) CONFIG_PATH="${2:-}"; shift 2 ;;
     --service-name) HAPROXY_SERVICE="${2:-}"; shift 2 ;;
+    --agent-version) AGENT_PIN="${2:-}"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --install-haproxy) HAPROXY_INSTALL="yes"; shift ;;
     --skip-haproxy) HAPROXY_INSTALL="no"; shift ;;
@@ -221,12 +228,19 @@ LOCAL_VER=""
 if [ -f "$INSTALL_DIR/haproxy-agent.js" ]; then
   LOCAL_VER=$(grep -m1 -o "AGENT_VERSION = '[^']*'" "$INSTALL_DIR/haproxy-agent.js" 2>/dev/null | sed "s/AGENT_VERSION = '//;s/'//")
 fi
+# 解析下载用的 ref：AGENT_PIN 锁定优先，其次 main 最新 commit sha（绕过 CDN 缓存）
+if [ -n "$AGENT_PIN" ]; then
+  AGENT_REF="$AGENT_PIN"
+  log "已锁定 agent 版本: $AGENT_PIN"
+else
+  AGENT_REF="${AGENT_SHA_PRE:-main}"
+fi
 AGENT_SHA_PRE=""
 if command -v curl >/dev/null 2>&1; then
   AGENT_SHA_PRE="$(fetch_agent_sha)"
 fi
 if [ -n "$AGENT_SHA_PRE" ]; then
-  REMOTE_VER=$(fetch_remote_ver "https://raw.githubusercontent.com/$AGENT_REPO/$AGENT_SHA_PRE/$AGENT_PATH")
+  REMOTE_VER=$(fetch_remote_ver "https://raw.githubusercontent.com/$AGENT_REPO/$AGENT_REF/$AGENT_PATH")
 fi
 if [ -z "$REMOTE_VER" ]; then
   REMOTE_VER=$(fetch_remote_ver "https://raw.githubusercontent.com/$AGENT_REPO/main/$AGENT_PATH")
@@ -257,7 +271,9 @@ if [ "$NEED_DOWNLOAD" -eq 1 ]; then
     fi
   }
   # 1) 优先解析 main 分支最新 commit sha（走 api.github.com，无 CDN 缓存）
-  if command -v curl >/dev/null 2>&1; then
+  if [ -n "$AGENT_PIN" ]; then
+    AGENT_SHA="$AGENT_PIN"
+  elif command -v curl >/dev/null 2>&1; then
     AGENT_SHA="$(fetch_agent_sha)"
   fi
   ok=0

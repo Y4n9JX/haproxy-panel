@@ -6,7 +6,8 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node tests/test-smoke.js && node tests/test-e2e.js"
+    "test": "node tests/test-smoke.js && node tests/test-e2e.js && node tests/test-features.js && node tests/test-autosync.js && node tests/test-haproxy-manage.js && node tests/test-reload-ip.js && node tests/test-probe-ip.js",
+    "test:fast": "node tests/test-smoke.js && node tests/test-e2e.js"
   },
   "engines": {
     "node": ">=22.5.0"
