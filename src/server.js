@@ -184,7 +184,7 @@ route('POST', '/api/probe/poll', async (req, res) => {
   const server = probe.findByProbeKey(key);
   if (!server) return json(res, 401, { error: '探针凭据无效' });
   // 心跳携带的 host_ip 用于 IP 自动纠正（换 IP / 云厂商漂移）
-  const tasks = probe.poll(server.id, b.host_ip);
+  const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version);
   // 探针顺带上报流量统计（60 秒心跳一次）
   if (b.stats && typeof b.stats === 'object') {
     try { probe.saveStats(server.id, b.stats); } catch (e) { /* 统计失败不影响轮询 */ }
@@ -724,6 +724,81 @@ route('POST', '/api/servers/:id/upgrade-agent', async (req, res, p) => {
       message: r.message || 'agent 升级任务完成', changes: {},
     });
     json(res, 200, { ok: true, message: r.message || 'agent 升级任务完成', upgraded: !!r.upgraded, from: r.from || s.agent_version });
+  } catch (e) {
+    json(res, 200, { ok: false, message: String(e.message || e) });
+  }
+});
+
+route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
+  if (!requireAdmin(req, res)) return;
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
+  if (!s) return json(res, 404, { error: 'not found' });
+  const b = await readBody(req).catch(() => ({}));
+  const action = String(b.action || 'install');
+  if (action !== 'install' && action !== 'uninstall') {
+    return json(res, 400, { error: 'action 必须是 install 或 uninstall' });
+  }
+  const mode = sync.modeOf(s);
+  try {
+    if (mode === 'probe') {
+      if (!probe.isProbeOnline(s)) {
+        return json(res, 200, { ok: false, message: '探针离线，无法执行' });
+      }
+      const task = probe.createTask(s.id, 'haproxy_manage', {
+        action,
+        service_name: s.service_name || '',
+      });
+      const done = await probe.waitTask(task.id, Number(process.env.PROBE_HA_TIMEOUT_MS || 600000));
+      if (!done) return json(res, 200, { ok: false, message: '探针未响应（可能离线）' });
+      if (done.status !== 'ok') {
+        sync.logSync({
+          serverId: s.id, serverName: s.name, groupId: s.group_id,
+          action: 'haproxy-' + action, status: 'error', message: done.error || '执行失败', changes: {},
+        });
+        return json(res, 200, { ok: false, message: done.error || '执行失败' });
+      }
+      const r = done.result || {};
+      // 回写安装状态
+      if (typeof r.installed === 'boolean') {
+        db.prepare('UPDATE servers SET haproxy_installed = ?, haproxy_version = ?, updated_at = ? WHERE id = ?')
+          .run(r.installed ? 1 : 0, String(r.version || ''), now(), s.id);
+      }
+      // agent 侧显式返回 ok:false 时代表操作实际失败（任务本身执行完成了）
+      const agentFailed = r.ok === false;
+      sync.logSync({
+        serverId: s.id, serverName: s.name, groupId: s.group_id,
+        action: 'haproxy-' + action, status: agentFailed ? 'error' : 'ok',
+        message: (action === 'install' ? '安装 haproxy: ' : '卸载 haproxy: ') + (r.message || '完成'), changes: {},
+      });
+      if (!agentFailed) {
+        audit(req, 'server_haproxy_' + action, {
+          targetType: 'server', targetName: s.name,
+          detail: (action === 'install' ? '安装 haproxy: ' : '卸载 haproxy: ') + s.name,
+        });
+      }
+      return json(res, 200, {
+        ok: !agentFailed, action,
+        installed: r.installed !== undefined ? r.installed : undefined,
+        version: r.version || '',
+        service_state: r.service_state || '',
+        backup_dir: r.backup_dir || '',
+        message: r.message || '完成',
+      });
+    }
+    // SSH 模式：直接远程执行
+    const svc = s.service_name || 'haproxy';
+    const cmd = action === 'install'
+      ? ('command -v haproxy >/dev/null 2>&1 || (apt-get update -y >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy) || yum install -y haproxy || dnf install -y haproxy || apk add --no-cache haproxy')
+      : ('systemctl stop ' + svc + ' 2>&1; systemctl disable ' + svc + ' 2>&1; DEBIAN_FRONTEND=noninteractive apt-get remove -y haproxy 2>&1 || yum remove -y haproxy || dnf remove -y haproxy || apk del haproxy');
+    const out = await ssh.sshExec(s, cmd + ' 2>&1', { timeout: 600000 });
+    const okFlag = !!out.ok;
+    sync.logSync({
+      serverId: s.id, serverName: s.name, groupId: s.group_id,
+      action: 'haproxy-' + action, status: okFlag ? 'ok' : 'error',
+      message: (okFlag ? '完成: ' : '失败: ') + String(out.stdout || out.stderr || '').slice(0, 300), changes: {},
+    });
+    audit(req, 'server_haproxy_' + action, { targetType: 'server', targetName: s.name, detail: action + ' haproxy ' + s.name });
+    json(res, 200, { ok: okFlag, action, message: String(out.stdout || out.stderr || (okFlag ? '完成' : '失败')).slice(0, 500) });
   } catch (e) {
     json(res, 200, { ok: false, message: String(e.message || e) });
   }

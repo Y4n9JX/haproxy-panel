@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS servers (
   auto_managed INTEGER DEFAULT 0,
   stats_json   TEXT DEFAULT '',
   stats_at     TEXT,
+  haproxy_installed INTEGER DEFAULT 0,
+  haproxy_version TEXT DEFAULT '',
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   UNIQUE(group_id, name)
@@ -260,6 +262,8 @@ ensureColumn('servers', 'machine_id', "TEXT DEFAULT ''");
 ensureColumn('servers', 'auto_managed', 'INTEGER DEFAULT 0');
 ensureColumn('servers', 'stats_json', "TEXT DEFAULT ''");
 ensureColumn('servers', 'stats_at', 'TEXT');
+ensureColumn('servers', 'haproxy_installed', 'INTEGER DEFAULT 0');
+ensureColumn('servers', 'haproxy_version', "TEXT DEFAULT ''");
 ensureColumn('groups', 'template_id', "TEXT DEFAULT ''");
 
 // 索引必须在补列之后创建，否则老库会因缺列而启动失败

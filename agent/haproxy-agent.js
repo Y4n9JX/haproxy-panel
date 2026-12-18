@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.11.1';
+const AGENT_VERSION = '1.12.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -365,6 +365,65 @@ async function reloadHaproxyGraceful(serviceName, customCmd) {
     }
   } catch { /* ignore */ }
   return { ok: false, message: '该服务不支持 reload（systemd / init.d / rc-service 均无 reload 能力）' };
+}
+
+/**
+ * 卸载 haproxy（面板「卸载 HAProxy」按钮）。
+ *
+ * 安全约定：
+ *   1. 先停用并 disable 服务，避免残留进程占着 443 端口；
+ *   2. 卸载前把 /etc/haproxy 整个目录备份到 /opt/haproxy-panel/backup/，
+ *      配置文件与证书绝不主动删除（apt remove 也会保留 /etc 下的配置）；
+ *   3. 不动 agent 自身（agent 是独立的 node 服务，不依赖 haproxy）。
+ */
+async function uninstallHaproxy() {
+  const svc = detectServiceName();
+  const wasInstalled = haproxyInstalled();
+  if (!wasInstalled) {
+    return { ok: true, installed: false, action: 'uninstall', message: 'haproxy 本就未安装，无需卸载', version: '', service_state: '' };
+  }
+  const version = haproxyVersion();
+
+  // 1) 备份配置目录（保险）
+  let backupDir = '';
+  try {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    backupDir = path.join(STATE_DIR, 'backup', 'haproxy-' + ts);
+    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    if (fs.existsSync('/etc/haproxy')) {
+      fs.cpSync('/etc/haproxy', path.join(backupDir, 'haproxy'), { recursive: true });
+    }
+  } catch (e) { /* 备份失败不阻断卸载 */ }
+
+  log('正在卸载 haproxy…');
+  // 2) 停用服务
+  let stopMsg = '';
+  try {
+    const r = await runCmd('systemctl stop ' + svc + ' 2>&1; systemctl disable ' + svc + ' 2>&1; ' +
+      '/etc/init.d/' + svc + ' stop 2>&1; rc-service ' + svc + ' stop 2>&1; true', 60000);
+    stopMsg = String(r.output || '').trim();
+  } catch (e) { /* ignore */ }
+
+  // 3) 卸载软件包（remove 而非 purge，保留 /etc 配置）
+  const rm = await runCmd(
+    'DEBIAN_FRONTEND=noninteractive apt-get remove -y haproxy 2>&1 || ' +
+    'yum remove -y haproxy 2>&1 || ' +
+    'dnf remove -y haproxy 2>&1 || ' +
+    'apk del haproxy 2>&1 || true', 300000);
+
+  const stillThere = haproxyInstalled();
+  return {
+    ok: !stillThere,
+    installed: stillThere,
+    action: 'uninstall',
+    version: stillThere ? version : '',
+    service_state: haproxyServiceActive(svc),
+    backup_dir: backupDir,
+    message: stillThere
+      ? ('haproxy 卸载未完成（可能仍被其它包依赖）: ' + String(rm.output || '').slice(0, 300))
+      : 'haproxy 已卸载（配置已备份到 ' + (backupDir || '(备份失败)') + '）',
+    output: (stopMsg + '\n' + String(rm.output || '')).slice(0, 2000),
+  };
 }
 
 /** 机器指纹：/etc/machine-id，用于面板侧识别「同一台机器重装」 */
@@ -881,7 +940,15 @@ async function handleTask(task) {
     return { upgraded: false, message: '已是最新版本 (' + AGENT_VERSION + ')', from: AGENT_VERSION };
   }
 
-  if (kind === 'ensure_haproxy') {
+  if (kind === 'ensure_haproxy' || kind === 'haproxy_manage') {
+    // ensure_haproxy : 同步前的环境准备（没装就装）
+    // haproxy_manage : 面板显式触发的「安装 / 卸载 haproxy」按钮
+    const action = kind === 'haproxy_manage' ? String(payload.action || 'install') : 'install';
+
+    if (action === 'uninstall') {
+      return uninstallHaproxy();
+    }
+
     // 同步前的环境准备：确认 haproxy 已安装；没有则安装发行版最新版。
     // 只安装 haproxy 包本身，不改任何配置文件。
     const already = haproxyInstalled();
@@ -889,17 +956,23 @@ async function handleTask(task) {
       return {
         installed: true,
         newly_installed: false,
+        action: 'install',
         version: haproxyVersion(),
         service_state: haproxyServiceActive(detectServiceName()),
         message: 'haproxy 已安装',
       };
     }
     log('未检测到 haproxy，开始安装…');
-    const r = runCmd('apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy >/dev/null 2>&1 || yum install -y haproxy >/dev/null 2>&1 || dnf install -y haproxy >/dev/null 2>&1 || apk add --no-cache haproxy >/dev/null 2>&1', 600000);
+    const r = await runCmd('apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy >/dev/null 2>&1 || yum install -y haproxy >/dev/null 2>&1 || dnf install -y haproxy >/dev/null 2>&1 || apk add --no-cache haproxy >/dev/null 2>&1', 600000);
     const ok = haproxyInstalled();
+    // 显式点击「安装」时，安装失败必须明确报错，不能让面板误判为成功。
+    // ensure_haproxy（同步前自动准备）则保持原有语义，由调用方自行判断 installed。
+    const explicit = kind === 'haproxy_manage';
     return {
+      ok: explicit ? ok : undefined,
       installed: ok,
       newly_installed: ok,
+      action: 'install',
       version: ok ? haproxyVersion() : '',
       service_state: ok ? haproxyServiceActive(detectServiceName()) : '',
       message: ok ? 'haproxy 安装完成' : ('haproxy 安装失败: ' + String(r.output || '').slice(0, 300)),
@@ -1212,8 +1285,12 @@ async function main() {
         // 心跳带上本机 IP：IP 变化（换 IP / 重装 / 云厂商漂移）时面板能自动纠正
         let hostIpNow = '';
         try { hostIpNow = detectHostIp(); } catch { /* ignore */ }
+        // 心跳同时上报 haproxy 安装状态，面板据此显示「安装 / 卸载」按钮
+        let hpInstalled = false, hpVersion = '';
+        try { hpInstalled = haproxyInstalled(); hpVersion = haproxyVersion(); } catch { /* ignore */ }
         await request('POST', '/api/probe/poll', {
           probe_key: probeKey, heartbeat: true, config_hash: hash, stats, host_ip: hostIpNow,
+          haproxy_installed: hpInstalled, haproxy_version: hpVersion,
         }).catch(() => {});
       }
     } catch (e) {

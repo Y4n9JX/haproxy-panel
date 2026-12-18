@@ -366,6 +366,7 @@ function serverRowHtml(s) {
         <button class="btn sm" onclick="diffServer('${s.id}')">差异</button>
         <button class="btn sm" onclick="showVersions('${s.id}')" title="查看/回滚历史配置版本">版本</button>
         <button class="btn sm" onclick="reloadServer('${s.id}')" title="平滑重载 haproxy，不断开现有连接">重载</button>
+        <button class="btn sm" onclick="haproxyMenu('${s.id}')" title="安装或卸载本机的 haproxy">HAProxy</button>
         <button class="btn sm primary" onclick="syncServer('${s.id}')">同步</button>
         <button class="btn sm" onclick="editServer('${s.id}')">编辑</button>
         <button class="btn sm danger" onclick="delServer('${s.id}')">删除</button>
@@ -1300,6 +1301,55 @@ window.upgradeAgent = async function (id) {
     toast('升级失败：' + e.message);
   }
   loadAll();
+};
+
+window.haproxyMenu = function (id) {
+  const s = state.servers.find(x => x.id === id);
+  if (!s) return;
+  const installed = !!Number(s.haproxy_installed);
+  const ver = s.haproxy_version ? s.haproxy_version : (s.agent_info && s.agent_info.haproxy_version) || '';
+  const online = !!s.online;
+  const rows = `
+    <div class="field">
+      <label>当前状态</label>
+      <div>${installed ? '<span class="tag ok">已安装</span>' : '<span class="tag err">未安装</span>'}
+      ${ver ? '<span class="mono hint" style="margin-left:8px">' + esc(ver) + '</span>' : ''}</div>
+    </div>
+    <div class="field">
+      <label>操作</label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn primary" onclick="haproxyAction('${id}','install')">安装 haproxy</button>
+        <button class="btn danger" onclick="haproxyAction('${id}','uninstall')">卸载 haproxy</button>
+      </div>
+      <div class="hint">安装：装发行版最新版 haproxy（不改动配置文件）。<br>
+      卸载：先停止并禁用服务，备份 /etc/haproxy 到 /opt/haproxy-panel/backup/ 后卸载软件包，保留配置文件。</div>
+      ${online ? '' : '<div class="hint" style="color:var(--err)">探针离线，执行会失败。</div>'}
+    </div>`;
+  openModal('HAProxy 管理：' + (s.name || ''), rows, '<button class="btn" data-close>关闭</button>');
+};
+
+window.haproxyAction = async function (id, action) {
+  const s = state.servers.find(x => x.id === id);
+  const name = s ? s.name : id;
+  if (action === 'uninstall') {
+    if (!confirm('确认在 ' + name + ' 上【卸载 haproxy】？\n\n会停止并禁用 haproxy 服务，卸载软件包。\n配置文件会先备份到 /opt/haproxy-panel/backup/ 后保留。\n该机的 443 转发将立即中断。')) return;
+  } else {
+    if (!confirm('确认在 ' + name + ' 上【安装 haproxy】？（已是最新版本则不会重复安装）')) return;
+  }
+  closeModal && closeModal();
+  toast((action === 'install' ? '正在安装 haproxy' : '正在卸载 haproxy') + ' …');
+  try {
+    const r = await apiPost('/api/servers/' + id + '/haproxy', { action });
+    if (r && r.ok) {
+      toast((action === 'install' ? '安装完成：' : '卸载完成：') + (r.message || '成功'), 'ok');
+      if (r.backup_dir) toast('配置备份：' + r.backup_dir);
+    } else {
+      toast((action === 'install' ? '安装失败：' : '卸载失败：') + ((r && r.message) || '未知错误'), 'err');
+    }
+  } catch (e) {
+    toast('操作失败：' + e.message, 'err');
+  }
+  await loadAll(); render();
 };
 
 window.reloadServer = async function (id) {

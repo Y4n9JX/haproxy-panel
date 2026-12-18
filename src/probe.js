@@ -298,7 +298,7 @@ function cleanupStaleTasks() {
  * 机器换 IP（云厂商漂移 / 重装 / 换机）后，面板必须能自动纠正 host，
  * 否则面板永远显示旧 IP，SSH 模式也会连不上。
  */
-function poll(serverId, hostIpRaw) {
+function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw) {
   // 超时清理（全局，不限于当前服务器）。
   // pending 与 running 都要处理：running 是 agent 已领取但执行中，若 agent 中途掉线，
   // 任务会永远卡在 running，导致面板侧 waitTask 一直等到超时。
@@ -316,6 +316,14 @@ function poll(serverId, hostIpRaw) {
 
   db.prepare('UPDATE servers SET last_seen = ?, agent_status = ?, updated_at = ? WHERE id = ?')
     .run(now(), 'online', now(), serverId);
+
+  // agent 心跳上报的 haproxy 安装状态：面板据此决定显示「安装」还是「卸载」按钮
+  if (haproxyInstalledRaw !== null && haproxyInstalledRaw !== undefined) {
+    try {
+      db.prepare('UPDATE servers SET haproxy_installed = ?, haproxy_version = ?, updated_at = ? WHERE id = ?')
+        .run(haproxyInstalledRaw ? 1 : 0, String(haproxyVersionRaw || ''), now(), serverId);
+    } catch (e) { /* 忽略 */ }
+  }
 
   // IP 自动纠正：agent 心跳上报的 IP 与库里的不一致时更新。
   // 只更新探针自管（auto_managed=1）的机器，避免覆盖用户手工填写的 SSH 目标 IP。
