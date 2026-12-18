@@ -62,6 +62,33 @@ function clientIp(req) {
   return ip;
 }
 
+/* ============ 变更通知：rev + SSE 推送（替代盲轮询） ============ */
+/**
+ * 分层刷新策略：
+ *   1) rev：写操作让 rev +1，前端用 ?since=rev 廉价探测；
+ *   2) SSE：rev 一变立刻推给所有订阅的浏览器，秒级生效；
+ *   3) 轮询兜底：SSE 断了退回 30 秒轮询。
+ */
+let dataRevision = 0;
+const sseClients = new Set();
+let lastChangeReason = '';
+let lastChangeAt = '';
+
+function notifyChange(reason) {
+  dataRevision++;
+  lastChangeReason = reason || '';
+  lastChangeAt = new Date().toISOString();
+  broadcastSse();
+  return dataRevision;
+}
+
+function broadcastSse() {
+  const payload = 'event: change\n' +
+    'data: ' + JSON.stringify({ rev: dataRevision, reason: lastChangeReason, at: lastChangeAt }) + '\n\n';
+  for (const c of Array.from(sseClients)) {
+    try { c.res.write(payload); } catch { sseClients.delete(c); }
+  }
+}
 function checkAuth(req, url) {
   if (API_TOKEN) {
     const h = req.headers['authorization'] || '';
@@ -141,7 +168,7 @@ const routes = [];
 function route(method, pattern, handler) {
   const keys = [];
   const re = new RegExp('^' + pattern.replace(/:([A-Za-z_]+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$');
-  routes.push({ method, re, keys, handler });
+  routes.push({ method, re, keys, handler, pattern });
 }
 
 // ---- probe (agent) public API ----
@@ -452,6 +479,30 @@ route('DELETE', '/api/groups/:id/install-tokens/:tid', (req, res, p) => {
 });
 
 // ---- servers ----
+/* SSE：浏览器订阅数据变更，rev 一变立刻推送 */
+route('GET', '/api/events/stream', (req, res, p, url) => {
+  if (!checkAuth(req, url)) return json(res, 401, { error: 'unauthorized' });
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 5000\n\n');
+  res.write('event: hello\ndata: ' + JSON.stringify({ rev: dataRevision }) + '\n\n');
+  sseClients.add({ res });
+  const keep = setInterval(() => { try { res.write(': ping\n\n'); } catch { clearInterval(keep); } }, 25000);
+  const drop = () => { clearInterval(keep); sseClients.delete({ res }); try { res.end(); } catch { /* ignore */ } };
+  req.on('close', drop);
+  req.on('error', drop);
+});
+
+/* 轻量探测：?since=<rev> 只回是否有变化（几十字节） */
+route('GET', '/api/events/poll', (req, res, p, url) => {
+  if (!checkAuth(req, url)) return json(res, 401, { error: 'unauthorized' });
+  const since = Number(url.searchParams.get('since') || 0);
+  json(res, 200, { rev: dataRevision, changed: dataRevision !== since, reason: lastChangeReason, at: lastChangeAt });
+});
 route('GET', '/api/servers', (req, res) => {
   const rows = db.prepare('SELECT * FROM servers ORDER BY group_id, name').all();
   // 附加后端健康去抖状态（瞬时异常 vs 确认异常）
@@ -1337,6 +1388,9 @@ const server = http.createServer(async (req, res) => {
         await r.handler(req, res, params, url);
       } catch (e) {
         if (!res.headersSent) json(res, 500, { error: String(e.message || e) });
+      }
+      if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
+        if (r.pattern !== '/api/probe/poll') notifyChange();
       }
       return;
     }
