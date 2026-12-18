@@ -51,6 +51,14 @@ HAP_PATH="agent/hap.js"
 # 先通过 GitHub API 拿到 main 的最新 commit sha，再按 sha 下载（sha 路径不会被缓存）。
 AGENT_SHA=""
 AGENT_URL=""
+# 脚本自身的可下载地址。
+# 关键：在 "curl -fsSL <url> | bash -s -- ..." 这种管道场景下，$0 是 "bash" 而不是脚本 URL，
+# 直接 echo "$0" 会打印出 "curl -fsSL bash | ..." 这种坏命令，用户照抄必然失败。
+# 因此这里用固定的 raw 地址；只有在用户显式指定了本地文件时才回退到 $0。
+SELF_URL="https://raw.githubusercontent.com/$AGENT_REPO/main/agent/install.sh"
+case "${BASH_SOURCE[0]:-$0}" in
+  /*|./*|../*) SELF_URL="${BASH_SOURCE[0]:-$0}" ;;
+esac
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -65,7 +73,7 @@ while [ $# -gt 0 ]; do
     --install-haproxy) HAPROXY_INSTALL="yes"; shift ;;
     --skip-haproxy) HAPROXY_INSTALL="no"; shift ;;
     -h|--help)
-      grep -E '^#' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,32p' "$SELF_URL" 2>/dev/null || grep -E '^#' "${BASH_SOURCE[0]:-$0}" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
@@ -139,8 +147,10 @@ if [ "$HAPROXY_INSTALLED" -eq 0 ]; then
     install_haproxy || echo "[install] haproxy 安装失败，agent 仍会安装（无 haproxy 时只能上报状态）" >&2
     HAPROXY_INSTALLED=1
   else
-    echo "[install] 跳过 haproxy 安装。稍后可执行以下命令安装并重装 agent：" >&2
-    echo "        curl -fsSL $0 | bash -s -- --install-haproxy --panel $PANEL_URL" >&2
+    echo "[install] 跳过 haproxy 安装。你有两种方式补装：" >&2
+    echo "        1) 在面板「服务器」页点该机的【HAProxy】按钮 -> 【安装 haproxy】（推荐，无需重装 agent）" >&2
+    echo "        2) 在本机执行以下命令（会同时把 agent 升到最新版）：" >&2
+    echo "           curl -fsSL $SELF_URL | bash -s -- --install-haproxy --panel $PANEL_URL" >&2
   fi
 fi
 
