@@ -265,6 +265,8 @@ function batchBarHtml() {
     <button class="btn sm" onclick="batchMove()">移动</button>
     <button class="btn sm" onclick="batchAction('sync')">批量同步</button>
     <button class="btn sm" onclick="batchAction('reload')">批量平滑重载</button>
+    <button class="btn sm" onclick="batchHap('install')">批量安装 HAProxy</button>
+    <button class="btn sm danger" onclick="batchHap('uninstall')">批量卸载 HAProxy</button>
     <button class="btn sm" onclick="batchAction('upgrade-agent')">批量升级 Agent</button>
     <button class="btn sm" onclick="batchAction('enable')">批量启用</button>
     <button class="btn sm" onclick="batchAction('disable')">批量停用</button>
@@ -285,6 +287,30 @@ window.batchMove = async function () {
   } catch (e) { toast(e.message, 'err'); }
 };
 
+window.batchHap = async function (action) {
+  const n = state.selected.size;
+  if (!n) return toast('请先选择服务器', 'err');
+  const verb = action === 'install' ? '安装' : '卸载';
+  if (action === 'uninstall' && !confirm('确认在选中的 ' + n + ' 台服务器上【卸载 haproxy】？\n\n会停止并禁用 haproxy 服务，卸载软件包，443 转发将中断。\n配置文件会先备份再保留。')) return;
+  if (action === 'install' && !confirm('确认在选中的 ' + n + ' 台服务器上【安装 haproxy】？')) return;
+  document.querySelector('#b-result').textContent = '执行中…';
+  try {
+    const ids = [...state.selected];
+    // 逐台调用（逐台返回结果更清晰）
+    const results = [];
+    for (const id of ids) {
+      const r = await apiPost('/api/servers/' + id + '/haproxy', { action });
+      results.push({ id, ok: !!r.ok, message: r && r.message });
+    }
+    const okc = results.filter(x => x.ok).length;
+    document.querySelector('#b-result').textContent = '完成 ' + okc + '/' + results.length;
+    toast('批量' + verb + '完成：成功 ' + okc + '/' + results.length, okc === results.length ? 'ok' : 'err');
+    state.selected.clear(); await loadAll(); render();
+  } catch (e) {
+    const el = document.querySelector('#b-result'); if (el) el.textContent = '失败: ' + e.message;
+    toast(e.message, 'err');
+  }
+};
 window.batchAction = async function (action) {
   if (action === 'delete' && !confirm(`确定删除选中的 ${state.selected.size} 台服务器？此操作不可恢复。`)) return;
   if (action === 'sync' && !confirm(`同步选中的 ${state.selected.size} 台服务器？会改写远端 haproxy.cfg 并 reload。`)) return;
