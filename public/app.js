@@ -85,6 +85,77 @@ window.__hapParameterize = function (content, selected) {
 const state = { groups: [], servers: [], logs: [], stats: {}, view: 'overview', user: null,
   templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], selected: new Set() };
 
+/* ============ 自动刷新（30 秒，数据没变不重绘，避免丢焦点与闪烁） ============ */
+let autoRefreshTimer = null;
+const AUTO_REFRESH_MS = 30 * 1000;
+let lastSnapshot = null;
+function snapshot() {
+  return JSON.stringify({
+    servers: (state.servers||[]).map(x => ({id:x.id,online:x.online,agent_status:x.agent_status,haproxy_installed:x.haproxy_installed,haproxy_version:x.haproxy_version,last_sync_at:x.last_sync_at,last_status:x.last_status})),
+    groups: (state.groups||[]).map(x => ({id:x.id,name:x.name})),
+    stats: state.stats,
+  });
+}
+function startAutoRefresh() {
+  if (autoRefreshTimer) return;
+  autoRefreshTimer = setInterval(async () => {
+    // 页面隐藏或有模态框弹出时暂停刷新
+    if (document.hidden) return;
+    if ($('#modal-root') && $('#modal-root').innerHTML.trim()) return;
+    // 正在输入框里打字时跳过刷新，别打断用户
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return;
+    try {
+      const before = snapshot();
+      await loadAll();
+      const after = snapshot();
+      // 数据没变化就不重绘：避免闪烁、丢滚动位置、抢输入焦点
+      if (before === after) return;
+      lastSnapshot = after;
+      render();
+    } catch (e) { /* 静默忽略，避免刷新报错干扰用户 */ }
+  }, AUTO_REFRESH_MS);
+}
+function stopAutoRefresh() {
+  if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
+}
+// 页面可见性变化时自动暂停/恢复
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopAutoRefresh(); else startAutoRefresh();
+});
+// 卸载页面时清理
+window.addEventListener('beforeunload', () => stopAutoRefresh());
+
+/* ---- 手动刷新 + 自动刷新开关 ---- */
+window.manualRefresh = async function () {
+  const btn = document.querySelector('#btn-refresh');
+  if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+  try {
+    await loadAll();
+    lastSnapshot = snapshot();
+    render();
+    toast('已刷新', 'ok');
+  } catch (e) {
+    toast('刷新失败：' + e.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '刷新'; }
+  }
+};
+
+let autoRefreshOn = localStorage.getItem('hap_autorefresh') !== '0';
+function applyAutoRefreshState() {
+  const btn = document.querySelector('#btn-autorefresh');
+  if (btn) btn.textContent = '自动刷新: ' + (autoRefreshOn ? '开' : '关');
+  if (autoRefreshOn) startAutoRefresh(); else stopAutoRefresh();
+}
+window.toggleAutoRefresh = function () {
+  autoRefreshOn = !autoRefreshOn;
+  localStorage.setItem('hap_autorefresh', autoRefreshOn ? '1' : '0');
+  applyAutoRefreshState();
+  toast('自动刷新已' + (autoRefreshOn ? '开启' : '关闭'), 'ok');
+};
+window.addEventListener('load', applyAutoRefreshState);
+
 /* ============ utils ============ */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1805,6 +1876,7 @@ async function changeMyPassword() {
   try {
     const me = await apiGet('/api/auth/me');
     state.user = me.user;
+    applyAutoRefreshState();
     document.body.classList.remove('logged-out');
     await loadAll();
     render();

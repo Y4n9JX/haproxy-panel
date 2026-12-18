@@ -20,6 +20,8 @@
     <button class="tab" data-view="audit">审计日志</button>
   </nav>
   <div class="actions">
+    <button id="btn-refresh" class="btn sm" onclick="manualRefresh()" title="立即刷新数据">刷新</button>
+    <button id="btn-autorefresh" class="btn sm" onclick="toggleAutoRefresh()" title="自动刷新开关">自动刷新: 开</button>
     <button id="btn-sync-all" class="btn primary">全部同步</button>
     <button id="btn-sync-all-dry" class="btn">预览全部差异</button>
     <div class="usermenu">
