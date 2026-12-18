@@ -904,7 +904,7 @@ route('POST', '/api/servers/:id/reload', async (req, res, p) => {
         action: 'reload', status: 'ok',
         message: (graceful ? '平滑重载: ' : '重载: ') + (r.message || '完成'), changes: {},
       });
-      audit(req, 'server_reload', { targetType: 'server', targetName: s.name, detail: (graceful ? '平滑重载' : '重载') + ' ' + s.name });
+      audit(req, 'server_reload', { targetType: 'server', targetId: s.id, targetName: s.name, detail: (graceful ? '平滑重载' : '重载') + ' ' + s.name });
       return json(res, 200, { ok: true, message: r.message || '重载完成', graceful, service_state: r.service_state || '' });
     }
     // SSH 模式：直接远程执行 reload
@@ -917,7 +917,7 @@ route('POST', '/api/servers/:id/reload', async (req, res, p) => {
       action: 'reload', status: okFlag ? 'ok' : 'error',
       message: (okFlag ? '重载完成: ' : '重载失败: ') + String(out.stdout || out.stderr || '').slice(0, 300), changes: {},
     });
-    audit(req, 'server_reload', { targetType: 'server', targetName: s.name, detail: '重载 ' + s.name });
+    audit(req, 'server_reload', { targetType: 'server', targetId: s.id, targetName: s.name, detail: '重载 ' + s.name });
     json(res, 200, { ok: okFlag, message: String(out.stdout || out.stderr || (okFlag ? '重载完成' : '重载失败')).slice(0, 500), graceful });
   } catch (e) {
     json(res, 200, { ok: false, message: String(e.message || e) });
