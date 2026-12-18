@@ -494,6 +494,9 @@ route('DELETE', '/api/groups/:id/install-tokens/:tid', (req, res, p) => {
 // ---- servers ----
 /* SSE：浏览器订阅数据变更，rev 一变立刻推送 */
 route('GET', '/api/events/stream', (req, res, p, url) => {
+  // EventSource 无法发送 Authorization header：
+  //   1) 浏览器自动带同源 cookie（SESSION_COOKIE）
+  //   2) 兜底支持 ?token=API_TOKEN
   if (!checkAuth(req, url)) return json(res, 401, { error: 'unauthorized' });
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -504,7 +507,7 @@ route('GET', '/api/events/stream', (req, res, p, url) => {
   res.write('retry: 5000\n\n');
   res.write('event: hello\ndata: ' + JSON.stringify({ rev: dataRevision }) + '\n\n');
   sseClients.set(req, res);
-  const keep = setInterval(() => { try { res.write(': ping\n\n'); } catch { clearInterval(keep); } }, 25000);
+  const keep = setInterval(() => { try { res.write(': ping\n\n'); } catch { clearInterval(keep); sseClients.delete(req); } }, 25000);
   const drop = () => { clearInterval(keep); sseClients.delete(req); try { res.end(); } catch { /* ignore */ } };
   req.on('close', drop);
   req.on('error', drop);
