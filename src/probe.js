@@ -116,7 +116,12 @@ function register({ install_token, group_token, probe_key, hostname, platform, a
   // 真实来源 IP（面板看到的客户端公网地址）优先于 agent 自报 IP
   const remote = normalizeIp(remote_ip);
   const reported = normalizeIp(host_ip);
-  const effectiveHostIp = (remote && !isPrivateIp(remote)) ? remote : (reported && !isPrivateIp(reported) ? reported : (remote || reported));
+  // 注意：绝不能在两者都是私网/回环时兜底采用它们。
+  // 面板机自身的 agent 用 --panel http://127.0.0.1:8787 连接，
+  // 兜底逻辑会把 host 写成 127.0.0.1，导致面板再也连不回这台机器。
+  // 没有可用的公网地址时保持 host 原样不动。
+  const effectiveHostIp = (remote && !isPrivateIp(remote)) ? remote
+    : (reported && !isPrivateIp(reported) ? reported : '');
 
   if (group_token) {
     // 组级令牌：在同组内可被多台机器复用，Agent 自动建档
