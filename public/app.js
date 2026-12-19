@@ -82,8 +82,8 @@ window.__hapParameterize = function (content, selected) {
 };
 
 /* ============ state ============ */
-const state = { groups: [], servers: [], logs: [], stats: {}, view: 'overview', user: null,
-  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], selected: new Set() };
+const state = { groups: [], servers: [], logs: [], stats: {}, view: (localStorage.getItem('hp.view') || 'overview'), user: null,
+  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], selected: newSet ? new Set() : new Set() };
 
 /* ============ 数据变更推送（SSE 优先，轮询兜底） ============ */
 
@@ -119,9 +119,11 @@ function startDataPush() {
       try { applyData(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
     });
     es.onerror = () => {
+      // readyState=CONNECTING(0)：浏览器会按 retry:5000 自动重连，不要关掉它
+      if (es.readyState === 0) return;
+      // 彻底断了（CLOSED）：关掉残尸，退回 30 秒轮询兜底
       try { es.close(); } catch (e) { /* ignore */ }
       sseEs = null;
-      // SSE 断了：退回 30 秒轮询 /api/events/poll 兜底
       if (!sseTimer) { sseTimer = setInterval(pollRev, 30000); pollRev(); }
     };
     sseEs = es;
@@ -1712,6 +1714,7 @@ document.querySelectorAll('.tab').forEach(t => {
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
     state.view = t.dataset.view;
+    localStorage.setItem('hp.view', t.dataset.view);
     // 首次进入某些页时按需拉取附加数据
     if (state.view === 'traffic') { await loadDailyStatsQuiet(30); }
     if (state.view === 'templates' && !(state.templates || []).length) { await refreshTemplates().catch(() => {}); }
