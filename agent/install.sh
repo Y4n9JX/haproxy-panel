@@ -154,10 +154,28 @@ if [ "$HAPROXY_INSTALLED" -eq 0 ]; then
     install_haproxy || echo "[install] haproxy 安装失败，agent 仍会安装（无 haproxy 时只能上报状态）" >&2
     HAPROXY_INSTALLED=1
   else
+    # 构造"补装 haproxy"的完整可执行命令：
+    # 必须带上凭据参数，否则用户复制后脚本会因缺少 --token/--key 直接报错退出。
+    # 优先复用本机已有 probe_key（agent 装好后落在 state 里），其次回显原令牌。
+    HAP_CMD_CRED=""
+    _st="${STATE_DIR:-/etc/haproxy-panel}/agent.json"
+    if [ -f "$_st" ]; then
+      _k=""
+      if command -v node >/dev/null 2>&1; then
+        _k="$(node -e "try{process.stdout.write(String(require('$_st').probe_key||''))}catch(e){}" 2>/dev/null || true)"
+      fi
+      if [ -z "$_k" ]; then
+        _k="$(grep -o '"probe_key"[[:space:]]*:[[:space:]]*"[^"]*"' "$_st" 2>/dev/null | head -n1 | sed 's/.*:[[:space:]]*"\([^"\]*\)".*/\1/' || true)"
+      fi
+      [ -n "$_k" ] && HAP_CMD_CRED="--key $_k"
+    fi
+    [ -z "$HAP_CMD_CRED" ] && [ -n "$GROUP_TOKEN" ] && HAP_CMD_CRED="--group-token $GROUP_TOKEN"
+    [ -z "$HAP_CMD_CRED" ] && [ -n "$INSTALL_TOKEN" ] && HAP_CMD_CRED="--token $INSTALL_TOKEN"
+    [ -z "$HAP_CMD_CRED" ] && HAP_CMD_CRED="<在面板点【安装命令】重新获取>"
     echo "[install] 跳过 haproxy 安装。你有两种方式补装：" >&2
     echo "        1) 在面板「服务器」页点该机的【HAProxy】按钮 -> 【安装 haproxy】（推荐，无需重装 agent）" >&2
     echo "        2) 在本机执行以下命令（会同时把 agent 升到最新版）：" >&2
-    echo "           curl -fsSL $SELF_URL | bash -s -- --install-haproxy --panel $PANEL_URL" >&2
+    echo "           curl -fsSL $SELF_URL | bash -s -- --install-haproxy --panel $PANEL_URL $HAP_CMD_CRED" >&2
   fi
 fi
 
