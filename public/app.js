@@ -1849,16 +1849,52 @@ async function delUser(id, name) {
   } catch (e) { toast(e.message, 'err'); }
 }
 
-async function changeMyPassword() {
-  const oldPwd = prompt('当前密码：');
-  if (!oldPwd) return;
-  const newPwd = prompt('新密码（至少6位）：');
-  if (!newPwd) return;
-  try {
-    await apiPost('/api/auth/password', { old_password: oldPwd, new_password: newPwd });
-    toast('密码已修改', 'ok');
-  } catch (e) { toast(e.message, 'err'); }
-}
+/* 修改自己的密码：正式弹窗（替代 prompt），密码框 + 确认 + 实时校验 */
+window.changeMyPassword = function () {
+  openModal('修改密码', `
+    <div class="field"><label>当前密码</label><input id="cp-old" type="password" autocomplete="current-password" placeholder="当前登录密码"></div>
+    <div class="field"><label>新密码</label><input id="cp-new" type="password" autocomplete="new-password" placeholder="至少 6 位"></div>
+    <div class="field"><label>确认新密码</label><input id="cp-confirm" type="password" autocomplete="new-password" placeholder="再输入一次新密码"></div>
+    <div class="hint" id="cp-tip">修改成功后其它设备的登录会失效，需要重新登录。</div>
+  `, `<button class="btn" data-close>取消</button><button class="btn primary" id="cp-save">确认修改</button>`);
+
+  const oldEl = document.getElementById('cp-old');
+  const newEl = document.getElementById('cp-new');
+  const confEl = document.getElementById('cp-confirm');
+  const tip = document.getElementById('cp-tip');
+  const save = document.getElementById('cp-save');
+
+  function validate() {
+    let msg = '', bad = false;
+    if (!oldEl.value) { msg = '请输入当前密码'; bad = true; }
+    else if (newEl.value.length < 6) { msg = '新密码至少 6 位'; bad = true; }
+    else if (newEl.value !== confEl.value) { msg = '两次输入的新密码不一致'; bad = true; }
+    tip.textContent = msg || '修改成功后其它设备的登录会失效，需要重新登录。';
+    tip.style.color = bad ? 'var(--err)' : 'var(--fg3)';
+    return !bad;
+  }
+  [oldEl, newEl, confEl].forEach(el => el.addEventListener('input', validate));
+  newEl.addEventListener('blur', validate);
+  confEl.addEventListener('blur', validate);
+
+  async function submit() {
+    if (!validate()) return;
+    save.disabled = true; save.textContent = '提交中…';
+    try {
+      await apiPost('/api/auth/password', { old_password: oldEl.value, new_password: newEl.value });
+      closeModal();
+      toast('密码已修改，请记好新密码', 'ok');
+    } catch (e) {
+      tip.textContent = e.message || '修改失败';
+      tip.style.color = 'var(--err)';
+      save.disabled = false; save.textContent = '确认修改';
+    }
+  }
+  save.onclick = submit;
+  // 回车提交
+  [oldEl, newEl, confEl].forEach(el => el.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); }));
+  oldEl.focus();
+};
 
 /* ============ boot ============ */
 (async function boot() {
