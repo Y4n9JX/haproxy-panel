@@ -1453,7 +1453,7 @@ window.testServer = async function (id) {
         <td class="mono">${b.bin || 0} / ${b.bout || 0}</td></tr>`).join('') : '';
     openModal('连接测试：' + (srv.name || ''), `
       <div class="grid2">
-        <div class="field"><label>结果</label><div>${r.ok ? '<span class="tag ok">连通</span>' : '<span class="tag err">失败</span>'}</div></div>
+        <div class="field"><label>结果</label><div>${r.ok ? '<span class="tag ok">连通</span>' : (r.timed_out ? '<span class="tag warn">超时</span>' : '<span class="tag err">失败</span>')}</div></div>
         <div class="field"><label>耗时</label><div>${r.ms} ms</div></div>
         <div class="field"><label>主机名</label><div class="mono">${esc(r.hostname || '—')}</div></div>
         <div class="field"><label>HAProxy 版本</label><div class="mono">${esc(r.version || '—')}</div></div>

@@ -269,7 +269,7 @@ function readConfig(cfgPath) {
 /** haproxy -c -f <file> 语法校验 */
 function checkSyntax(cfgPath) {
   try {
-    const out = execFileSync('haproxy', ['-c', '-f', cfgPath], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = execFileSync('haproxy', ['-c', '-f', cfgPath], { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] });
     return { ok: true, output: (out || '').trim() };
   } catch (e) {
     const msg = ((e.stdout || '') + (e.stderr || '')).trim();
@@ -582,7 +582,13 @@ function readStatUnix(sock) {
     try {
       const out = execFileSync('sh', ['-c', c], { encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
       if (out && out.indexOf('pxname') !== -1) return out;
-    } catch { /* try next */ }
+    } catch (e) {
+      // socket 文件存在但拒绝连接 = haproxy 进程没在跑（常见于崩溃循环 / 启动超时）。
+      // 这种情况下再换一种工具重试也是白等，直接放弃。
+      if (/Connection refused|No such file or directory/i.test(String((e.stderr || '') + (e.stdout || '') + (e.message || '')))) {
+        return '';
+      }
+    }
   }
   return '';
 }
@@ -697,7 +703,17 @@ function collectStats() {
       if (text) break;
     }
   }
-  if (!text) return { ok: false, error: '无法连接 haproxy stats socket' };
+  if (!text) {
+    // 补充诊断线索：服务是否在跑、是不是在崩溃循环
+    let hint = '无法连接 haproxy stats socket';
+    try {
+      const st = execFileSync('sh', ['-c',
+        'systemctl is-active haproxy 2>/dev/null || systemctl is-active ' + (detectServiceName() || 'haproxy') + ' 2>/dev/null'
+      ], { encoding: 'utf8', timeout: 5000 }).trim();
+      if (st && st !== 'active') hint += '（haproxy 服务状态: ' + st + '，服务未正常运行，流量统计不可用）';
+    } catch { /* ignore */ }
+    return { ok: false, error: hint };
+  }
 
   const rows = parseStatCsv(text);
   if (!rows.length) return { ok: false, error: 'show stat 无数据' };

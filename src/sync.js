@@ -193,13 +193,28 @@ async function probeTestServer(server, timeoutMs) {
     return { ok: false, ms, version: '', hostname: '', output: '探针无响应（离线或未安装最新 agent）', mode: 'probe' };
   }
   if (done.status !== 'ok') {
-    const err = done.error || '探针任务未成功完成';
+    // 任务失败但 agent 没给 error 文本时，从 result 里找线索（例如 stats.error / syntax_output），
+    // 否则用户只会看到一句没有信息量的"探针任务未成功完成"。
+    const res = done.result || {};
+    const hints = [];
+    if (res.stats && res.stats.error) hints.push('统计: ' + res.stats.error);
+    if (res.syntax_output) hints.push('语法校验: ' + String(res.syntax_output).trim().slice(0, 500));
+    if (res.message) hints.push(String(res.message));
+    const err = done.error || (hints.length ? hints.join('\n') : '探针任务未成功完成');
     // Old agents (<=1.5.0) do not know the probe_status task yet: fall back to the last heartbeat data.
     if (/unknown task type|未知任务类型/i.test(err)) {
       const fb = probeFallbackStatus(server, ms);
       if (fb) return fb;
     }
-    return { ok: false, ms, version: '', hostname: '', output: err, mode: 'probe' };
+    // 任务超时（agent 还在跑但太慢）：明确告诉用户是超时而不是任务本身报错
+    const timedOut = done.status === 'timeout' || (!done.error && ms >= timeout - 1500);
+    const output = timedOut
+      ? '探针响应超时（等待 ' + timeout + ' ms 未回传结果）。'
+        + (hints.length ? '\n' + hints.join('\n') : '')
+        + '\n常见原因：目标机 haproxy 服务异常（如反复崩溃重启）导致 agent 本地校验/采集阻塞；'
+        + '或网络抖动。可先在目标机执行 systemctl status haproxy 查看服务状态。'
+      : err;
+    return { ok: false, ms, version: '', hostname: '', output, mode: 'probe', timed_out: !!timedOut };
   }
   const r = done.result || {};
   // 面板端归一化：把未配置健康检查（no check）的后端计为在线，兼容旧版 agent
