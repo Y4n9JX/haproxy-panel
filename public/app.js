@@ -83,7 +83,7 @@ window.__hapParameterize = function (content, selected) {
 
 /* ============ state ============ */
 const state = { groups: [], servers: [], logs: [], stats: {}, view: (localStorage.getItem('hp.view') || 'overview'), user: null,
-  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], selected: newSet ? new Set() : new Set() };
+  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], selected: new Set() };
 
 /* ============ 数据变更推送（SSE 优先，轮询兜底） ============ */
 
