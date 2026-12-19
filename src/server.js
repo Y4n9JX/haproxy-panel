@@ -211,7 +211,7 @@ route('POST', '/api/probe/poll', async (req, res) => {
   const server = probe.findByProbeKey(key);
   if (!server) return json(res, 401, { error: '探针凭据无效' });
   // 心跳携带的 host_ip 用于 IP 自动纠正（换 IP / 云厂商漂移）
-  const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version);
+  const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version, clientIp(req));
   // 探针顺带上报流量统计（60 秒心跳一次）
   if (b.stats && typeof b.stats === 'object') {
     try { probe.saveStats(server.id, b.stats); } catch (e) { /* 统计失败不影响轮询 */ }

@@ -303,7 +303,7 @@ function cleanupStaleTasks() {
  * 机器换 IP（云厂商漂移 / 重装 / 换机）后，面板必须能自动纠正 host，
  * 否则面板永远显示旧 IP，SSH 模式也会连不上。
  */
-function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw) {
+function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remoteIpRaw) {
   // 超时清理（全局，不限于当前服务器）。
   // pending 与 running 都要处理：running 是 agent 已领取但执行中，若 agent 中途掉线，
   // 任务会永远卡在 running，导致面板侧 waitTask 一直等到超时。
@@ -330,24 +330,49 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw) {
     } catch (e) { /* 忽略 */ }
   }
 
-  // IP 自动纠正：agent 心跳上报的 IP 与库里的不一致时更新。
-  // 只更新探针自管（auto_managed=1）的机器，避免覆盖用户手工填写的 SSH 目标 IP。
+  // ---- IP 自动纠正 ----
+  // 候选 IP 的优先级：
+  //   1) remoteIp —— 面板在 TCP 层看到的连接来源地址。这是**最权威**的值：
+  //      云厂商 1:1 NAT 机器上，网卡上只有内网地址（10.x），agent 自己根本算不出公网 IP，
+  //      但面板看到的对端地址就是它真实的公网 IP。没有这一路，NAT 机器换 IP 永远纠正不了。
+  //   2) hostIp —— agent 自报（agent 能自报时作为冗余来源）。
+  // 两个来源都是私网/回环时不做任何修改（面板机自身 agent 走 127.0.0.1）。
+  const remote = normalizeIp(remoteIpRaw);
   const reported = normalizeIp(hostIpRaw);
-  if (reported && !isPrivateIp(reported)) {
+  const candidate = (remote && !isPrivateIp(remote)) ? remote
+    : (reported && !isPrivateIp(reported) ? reported : '');
+  if (candidate) {
     const cur = db.prepare('SELECT host, auto_managed, management_mode, name, group_id FROM servers WHERE id = ?').get(serverId);
     // 纠正条件：探针模式下 host 就是"这台机器的公网地址"（探针不走 SSH，host 仅用于展示/回连），
-    // 因此 agent 上报的 IP 始终是权威值；SSH 模式的 host 是用户手填的跳板/目标 IP，绝不能覆盖。
+    // 因此上报的 IP 是权威值；SSH 模式的 host 是用户手填的跳板/目标 IP，绝不能覆盖。
     const canCorrect = cur && (cur.management_mode === 'probe' || cur.auto_managed === 1);
-    if (canCorrect && cur.host !== reported) {
-      const oldHost = cur.host || '';
-      db.prepare('UPDATE servers SET host = ?, updated_at = ? WHERE id = ?').run(reported, now(), serverId);
-      console.log('[probe] IP 变化：' + serverId + ' ' + oldHost + ' -> ' + reported);
-      // 记录一条审计轨迹，便于回溯"IP 什么时候变的"
-      try {
-        db.prepare('INSERT INTO sync_logs (server_id,server_name,group_id,action,status,message,changes,created_at) VALUES (?,?,?,?,?,?,?,?)')
-          .run(serverId, cur.name || '', cur.group_id || '', 'ip-change', 'ok',
-            'IP 自动更新: ' + (oldHost || '(空)') + ' -> ' + reported, '{}', now());
-      } catch (e) { /* 审计写入失败不影响轮询 */ }
+    if (canCorrect && cur.host !== candidate) {
+      // 占用保护：candidate 已被别的服务器记录占用时不能改，
+      // 否则共用同一个 NAT 出口的多台机器会互相覆盖成同一个 IP。
+      const taken = db.prepare('SELECT name FROM servers WHERE host = ? AND id <> ?').get(candidate, serverId);
+      if (taken) {
+        try {
+          logSync({
+            serverId: serverId, serverName: cur.name || '', groupId: cur.group_id || '',
+            action: 'ip-conflict', status: 'warn',
+            message: '上报 IP ' + candidate + ' 已被「' + (taken.name || '其它服务器') + '」占用，跳过自动纠正',
+            changes: { reported: candidate, current: cur.host || '' },
+          });
+        } catch (e) { /* 审计写入失败不影响轮询 */ }
+      } else {
+        const oldHost = cur.host || '';
+        db.prepare('UPDATE servers SET host = ?, updated_at = ? WHERE id = ?').run(candidate, now(), serverId);
+        console.log('[probe] IP 变化：' + serverId + ' ' + oldHost + ' -> ' + candidate);
+        // 记录一条审计轨迹，便于回溯"IP 什么时候变的"
+        try {
+          logSync({
+            serverId: serverId, serverName: cur.name || '', groupId: cur.group_id || '',
+            action: 'ip-change', status: 'ok',
+            message: 'IP 自动更新: ' + (oldHost || '(空)') + ' -> ' + candidate,
+            changes: { from: oldHost, to: candidate },
+          });
+        } catch (e) { /* 审计写入失败不影响轮询 */ }
+      }
     }
   }
 

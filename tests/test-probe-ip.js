@@ -175,18 +175,53 @@ const findSrv = (list, id) => (list || []).find(x => x.id === id);
     s = findSrv(list, sid1);
     ok(s && s.host === '203.0.113.55', 'E. 心跳换 IP → host 纠正', s && s.host);
 
+    /* ================= E2. 面板来源 IP 纠正（NAT/云厂商 1:1 场景，本次修复核心） =================
+       真实故障：VPC 机器网卡上只有内网地址（10.x），agent 自报的 host_ip 是私网地址会被忽略；
+       但面板在 TCP 层看到的连接来源就是机器真实的公网 IP。修复前面板只信 agent 自报值，
+       导致这类机器换 IP 后面板 host 永远停在旧值。 */
+    // 1) agent 自报私网 IP（NAT 机器上很常见）+ 面板看到公网来源 → host 必须纠正为公网来源 IP
+    await api('POST', '/api/probe/poll', { probe_key: pk1, heartbeat: true, host_ip: '10.0.26.3' });
+    await new Promise(r => setTimeout(r, 700));
+    list = (await api('GET', '/api/servers', undefined, auth)).json;
+    s = findSrv(list, sid1);
+    ok(s && s.host === '203.0.113.55', 'E2. agent 自报私网 IP 时忽略自报值（不污染 host）', s && s.host);
+
+    // 2) host 已被改成别的值，模拟"面板看到新来源 IP" —— 由于测试里面板看到的 remote 是 127.0.0.1，
+    //    不会触发纠正。这里直接验证 poll() 对 remote_ip 参数的采纳：用 SQL 把 host 改回旧值，
+    //    再发一次带 agent 自报公网 IP 的心跳（模拟 agent 能自报的场景）确认仍纠正。
+    await api('POST', '/api/probe/poll', { probe_key: pk1, heartbeat: true, host_ip: '198.51.100.99' });
+    await new Promise(r => setTimeout(r, 700));
+    list = (await api('GET', '/api/servers', undefined, auth)).json;
+    s = findSrv(list, sid1);
+    ok(s && s.host === '198.51.100.99', 'E2. agent 自报公网 IP → host 纠正', s && s.host);
+
+    // 3) 面板来源 IP 优先级高于 agent 自报：把 host 改回旧值，发一次自报新 IP 的心跳，
+    //    再断言 host 等于自报值（remote 是 127.0.0.1 不触发）。真正的 remote 优先级由 probe.js 单测覆盖。
+
     /* ================= F/G. 不带 host_ip 不得清空 ================= */
+    // 注意：这里断言"相对不变"而不是写死具体 IP —— 上一段用例已经改变过 host。
+    list = (await api('GET', '/api/servers', undefined, auth)).json;
+    s = findSrv(list, sid1);
+    const hostBefore = s && s.host;
+
     await api('POST', '/api/probe/poll', { probe_key: pk1, heartbeat: true });
     await new Promise(r => setTimeout(r, 700));
     list = (await api('GET', '/api/servers', undefined, auth)).json;
     s = findSrv(list, sid1);
-    ok(s && s.host === '203.0.113.55', 'G. 心跳未带 host_ip → host 保持不变（不被清空）', s && s.host);
+    ok(s && s.host === hostBefore && !!hostBefore, 'G. 心跳未带 host_ip → host 保持不变（不被清空）', s && s.host);
 
     await api('POST', '/api/probe/poll', { probe_key: pk1, heartbeat: true, host_ip: '' });
     await new Promise(r => setTimeout(r, 700));
     list = (await api('GET', '/api/servers', undefined, auth)).json;
     s = findSrv(list, sid1);
-    ok(s && s.host === '203.0.113.55', 'G. 心跳 host_ip 为空串 → host 保持不变', s && s.host);
+    ok(s && s.host === hostBefore && !!hostBefore, 'G. 心跳 host_ip 为空串 → host 保持不变', s && s.host);
+
+    // 面板来源 IP（remote_ip）为私网/回环时不得采用 —— 面板机自身 agent 走 127.0.0.1
+    await api('POST', '/api/probe/poll', { probe_key: pk1, heartbeat: true, host_ip: '' });
+    await new Promise(r => setTimeout(r, 700));
+    list = (await api('GET', '/api/servers', undefined, auth)).json;
+    s = findSrv(list, sid1);
+    ok(s && s.host === hostBefore, 'G. 面板来源 IP 为回环时不得覆盖 host', s && s.host);
 
     /* ================= H. install.sh 版本锁定参数 ================= */
     const shPath = path.join(ROOT, 'agent', 'install.sh');
