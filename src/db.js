@@ -294,6 +294,32 @@ for (const table of ['split443','backend443']) {
       COMMIT;`);
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
+// Legacy IP rows have both directions but no group. Only restore an exact
+// server/day match with a single group, never duplicate bytes across groups.
+if (!db.prepare('PRAGMA table_info(split443)').all().some(c=>c.name==='v4_down')) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`ALTER TABLE split443 ADD COLUMN v4_down INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE split443 ADD COLUMN v6_down INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE split443 ADD COLUMN down_partial INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE backend443 ADD COLUMN upload INTEGER;
+      ALTER TABLE backend443 ADD COLUMN download INTEGER;
+      UPDATE split443 SET down_partial=1;
+      WITH history AS (
+        SELECT server_id,day,
+          sum(CASE WHEN family=4 THEN in_bytes ELSE 0 END) u4,
+          sum(CASE WHEN family=6 THEN in_bytes ELSE 0 END) u6,
+          sum(CASE WHEN family=4 THEN out_bytes ELSE 0 END) d4,
+          sum(CASE WHEN family=6 THEN out_bytes ELSE 0 END) d6
+        FROM ip_traffic_daily GROUP BY server_id,day
+      )
+      UPDATE split443 AS s SET v4_down=h.d4,v6_down=h.d6,down_partial=0
+        FROM history h WHERE s.server_id=h.server_id AND s.day=h.day AND s.v4=h.u4 AND s.v6=h.u6
+        AND NOT EXISTS (SELECT 1 FROM split443 x WHERE x.server_id=s.server_id
+          AND x.day=s.day AND x.group_id<>s.group_id);
+      COMMIT;`);
+  } catch(e) { db.exec('ROLLBACK'); throw e; }
+}
 ensureColumn('daily_stats','scope443','INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE TABLE IF NOT EXISTS daily_pre443 AS SELECT * FROM daily_stats WHERE 0');
 ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");

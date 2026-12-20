@@ -56,6 +56,13 @@ try {
   const report=probe.getStats('s',10).flow_today;
   assert.deepEqual(report.daily.map(d=>[d.v4,d.v6]),[[4,9]]);
   assert.deepEqual(report.backends.map(b=>[b.name,b.bytes]),[['b',39],['a',21]]);
-  console.log('PASS inbound-only IPv4/IPv6 and unique backend totals');
+  assert.deepEqual(report.daily.map(d=>[d.v4_down,d.v6_down]),[[8900,8900]]);
+  assert.deepEqual(report.backends.map(b=>[b.upload,b.download,b.unsplit]),[[13,26,0],[7,14,0]]);
+  assert.deepEqual(report.totals.map(t=>[t.upload,t.download,t.bytes]),[[20,40,60]]);
+  db.prepare("UPDATE backend443 SET upload=NULL,download=NULL WHERE name='a'").run();
+  probe.saveStats('s',sample(18,31,9050,21,30));
+  const mixed=probe.getStats('s',10).flow_today;
+  assert.deepEqual(mixed.totals.map(t=>[t.upload,t.download,t.unsplit,t.bytes]),[[16,32,21,69]]);
+  console.log('PASS directional traffic and unsplit backend history');
   console.log('PASS legacy archive and isolated daily counters');
 } finally { db.close();fs.rmSync(process.env.DATA_DIR,{recursive:true,force:true}); }

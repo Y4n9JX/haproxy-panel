@@ -187,3 +187,12 @@ td.num .sub{display:block;font-size:11px;color:var(--muted)}
 .lvl-error{color:var(--err)}
 .lvl-warning{color:var(--warn)}
 .lvl-info{color:var(--fg2)}
+.cards.duplex{grid-template-columns:repeat(4,minmax(0,1fr));font-variant-numeric:tabular-nums}
+.duplex .card .lbl{text-transform:none;letter-spacing:0}
+.duplex .num{margin-bottom:10px}
+.flow-direction{display:flex;justify-content:space-between;gap:12px;white-space:nowrap;color:var(--fg2);font-size:12px;margin-top:4px}
+.flow-direction b{font-weight:500;color:var(--fg)}
+.flow-scroll{overflow-x:auto}
+.flow-scroll th,.flow-scroll td{white-space:nowrap;font-variant-numeric:tabular-nums}
+@media(max-width:970px){.cards.duplex{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:540px){.cards.duplex{gap:8px}.duplex .card{padding:10px}.duplex .card .num{font-size:19px}.duplex .flow-direction{gap:4px;flex-wrap:wrap}}

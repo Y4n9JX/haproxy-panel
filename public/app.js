@@ -424,12 +424,14 @@ function flowCell(s,backend=false) {
   if (!s.online && !d && !b) return muted('离线 · 暂无数据');
   if (!s.stats?.backend_status) return muted('暂无 443 采样');
   if (backend) return b?`<b>${fmtBytes(b.bytes)}</b>
-    <div class="hint">${b.routes} 个后端 · 收发合计</div>
+    ${flowDirections(b)}${flowHistory(b)}
     <button class="btn sm" onclick="showTraffic('${s.id}')">查看各后端</button>`:muted('等待后端采样');
   if (!d) return muted(s.stats?.destinations?.status==='ok'?'等待第二次采样':'尚未采集 IPv4 / IPv6');
   const stale=!s.online||s.stats?.destinations?.status!=='ok';
-  return `<div><b>${fmtBytes(d.v4+d.v6)}</b> ${muted(stale?'上次采样':d.partial?'部分采样':'')}</div>
-    <div class="hint">IPv4　${fmtBytes(d.v4)}</div><div class="hint">IPv6　${fmtBytes(d.v6)}</div>`;
+  const total=entranceFlow([d]);
+  const line=f=>`<div class="hint">IPv${f}　↑ ${flowValue(d['v'+f])}　↓ ${flowValue(d['v'+f+'_down'])}</div>`;
+  return `<div><b>${flowValue(total.bytes)}</b> ${muted(stale?'上次采样':d.partial?'部分采样':'')}</div>
+    ${line(4)}${line(6)}${flowHistory(total)}`;
 }
 
 /** 单台服务器行 */
@@ -497,13 +499,13 @@ function viewServers() {
   if (orphan.length) groups.push({ g: { id: '__orphan__', name: '未分组' }, ss: orphan });
 
   const head = `<table>
-    <thead><tr><th style="width:34px"><input type="checkbox" aria-label="全选当前可见服务器" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="香港时间当日用户上传">今日 443 入站</th><th title="香港时间当日转发和回传">今日 SNI 后端</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
+    <thead><tr><th style="width:34px"><input type="checkbox" aria-label="全选当前可见服务器" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="香港时间当日用户上传和下载">今日 443 双向</th><th title="香港时间当日转发和回传">今日 SNI 后端</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
 
   const bodies = groups.map(({ g, ss }) => {
     const open = isGroupOpen(g.id);
     const sum = groupSummary(ss);
     const measured=ss.map(s=>s.today443).filter(Boolean);
-    const amount=k=>measured.length?fmtBytes(measured.reduce((n,d)=>n+d[k],0)):'—';
+    const amount=k=>flowValue(entranceFlow(measured,k).bytes);
     const backendTotals=ss.map(s=>s.backend443).filter(Boolean);
     const health = sum.total
       ? (sum.down > 0
@@ -519,7 +521,7 @@ function viewServers() {
             <b>${esc(g.name)}</b>
             <span class="tag">${sum.count} 台</span>
             <span class="tag ${sum.online === sum.count ? 'ok' : (sum.online ? 'warn' : 'err')}">在线 ${sum.online}/${sum.count}</span>
-            <span class="hint">今日 443 入站　IPv4 ${amount('v4')} · IPv6 ${amount('v6')}　后端 ${backendTotals.length?fmtBytes(backendTotals.reduce((n,d)=>n+d.bytes,0)):'—'} · 已采集 ${measured.length}/${ss.length}</span>
+            <span class="hint">今日 443 双向　IPv4 ${amount('v4')} · IPv6 ${amount('v6')}　后端 ${backendTotals.length?fmtBytes(backendTotals.reduce((n,d)=>n+d.bytes,0)):'—'} · 已采集 ${measured.length}/${ss.length}</span>
             ${health}
             <span class="grp-ops" onclick="event.stopPropagation()">
               ${g.id === '__orphan__' ? '' : `<button class="btn sm" onclick="openGroup('${esc(g.id)}')">管理</button>
@@ -874,7 +876,7 @@ window.editGroup = function (id) {
       </div>
     </div>
     <div class="field">
-      <label><input type="checkbox" style="width:auto" id="g-ip-traffic" ${g?.ip_traffic ? 'checked' : ''}> 按 IPv4 / IPv6 统计 443 入站</label>
+      <label><input type="checkbox" style="width:auto" id="g-ip-traffic" ${g?.ip_traffic ? 'checked' : ''}> 按 IPv4 / IPv6 统计 443 上传和下载</label>
       <div class="hint">需要 Agent 1.13.0 及以上。配置同步后生效，使用一个空闲连接跟踪槽位。建议先预览差异。</div>
     </div>
     <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
@@ -1673,7 +1675,7 @@ window.showTraffic = async function (id) {
   const flow=d.flow_today || {};
   openModal('流量统计 · ' + (d.server_name || s.name), `
     ${flowCards(flow)}
-    <p class="hint">香港时间 · 今日 443 入站按用户连接的地址类型统计。各后端合计包含转发和返回，前后两段独立计数。</p>
+    <p class="hint">香港时间 · 今日上传从用户流向后端，下载从后端返回用户。入口与后端分别计量，两段无需相加。</p>
     ${backendTable(flow.backends,'今日各后端总流量')}
     ${flowDays(d.flow)}
     <div class="hint">最近采样 ${esc(fmtTime(d.current_at))} · 当前连接 ${s.online&&cur?fmtCount(cur.current_sessions):'—'} · 累计会话 ${cur?fmtCount(cur.sessions):'—'}</div>

@@ -52,6 +52,8 @@ async function test() {
   db.prepare("UPDATE servers SET group_id='b' WHERE id='a'").run();
   send('a',4000001,7,'2');
   assert.equal(report('b').backends[0].bytes,36);
+  assert.deepEqual(report('b').daily.map(d=>[d.v6,d.v6_down]),[[1,2],[11,22]]);
+  assert.deepEqual(report('b').backends.map(b=>[b.upload,b.download]),[[12,24]]);
   assert.equal(report('a').backends[0].bytes,18000049);
   console.log('PASS restart, lost ack, HK midnight, group move, audit, reload');
 }

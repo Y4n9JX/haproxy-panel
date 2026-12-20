@@ -74,31 +74,67 @@ async function refreshTemplates() {
 function coverageTag(r) {
   return r.coverage===0 ? ' <span class="tag">缺少采样</span>' : r.coverage===1 ? ' <span class="tag warn">部分采样</span>' : '';
 }
+function flowValue(n) {
+  return Number.isFinite(n)?fmtBytes(n):'—';
+}
+function flowSum(rows,key) {
+  const values=rows.map(r=>r[key]).filter(Number.isFinite);
+  return values.length?values.reduce((a,b)=>a+b,0):null;
+}
+function entranceFlow(rows,family='') {
+  const keys=family?[family]:['v4','v6'];
+  const sum=suffix=>{
+    const amounts=keys.map(k=>flowSum(rows,k+suffix));
+    return amounts.every(Number.isFinite)?amounts.reduce((a,b)=>a+b,0):null;
+  };
+  const upload=sum(''),download=sum('_down');
+  return {upload,download,bytes:upload==null||download==null?null:upload+download,
+    down_partial:rows.some(d=>d.down_partial)};
+}
+function backendFlow(rows) {
+  return Object.fromEntries(['upload','download','bytes','unsplit'].map(k=>[k,flowSum(rows,k)]));
+}
+function flowHistory(r) {
+  if (r.unsplit>0) return `<div class="hint">含历史未拆分 ${fmtBytes(r.unsplit)}</div>`;
+  return r.down_partial?'<div class="hint">部分历史下载缺失</div>':'';
+}
+function flowDirections(r) {
+  return `<div class="flow-direction">↑ 上传 <b>${flowValue(r.upload)}</b></div>
+    <div class="flow-direction">↓ 下载 <b>${flowValue(r.download)}</b></div>`;
+}
 function flowCards(flow={}) {
-  const d=flow.daily || [],b=flow.backends || [];
-  const amount=(rows,k)=>rows.length?fmtBytes(rows.reduce((n,r)=>n+r[k],0)):'—';
-  return `<div class="cards">
-    <div class="card"><div class="lbl">443 IPv4 入站</div><div class="num">${amount(d,'v4')}</div></div>
-    <div class="card"><div class="lbl">443 IPv6 入站</div><div class="num">${amount(d,'v6')}</div></div>
-    <div class="card"><div class="lbl">SNI 后端收发合计</div><div class="num">${amount(b,'bytes')}</div></div>
+  const d=flow.daily||[];
+  const card=(label,r)=>`<div class="card"><div class="lbl">${label} · 双向合计</div>
+    <div class="num">${flowValue(r.bytes)}</div>${flowDirections(r)}${flowHistory(r)}</div>`;
+  return `<div class="cards duplex">
+    ${card('443 IPv4',entranceFlow(d,'v4'))}
+    ${card('443 IPv6',entranceFlow(d,'v6'))}
+    ${card('443 入口',entranceFlow(d))}
+    ${card('SNI 后端',backendFlow(flow.backends||[]))}
   </div>`;
 }
 function backendTable(rows=[],title) {
   const total=rows.reduce((a,b)=>a+b.bytes,0);
-  return `<div class="panel"><h3>${esc(title)}</h3>${rows.length?`<table>
-    <thead><tr><th>分组</th><th>后端名称</th><th>总流量</th><th>占比</th></tr></thead>
-    <tbody>${rows.map(r=>`<tr><td>${esc(r.group_name||"已删除分组")}</td><td class="mono">${esc(r.name)}</td><td>${fmtBytes(r.bytes)}</td>
-    <td>${total?(100*r.bytes/total).toFixed(1)+'%':'—'}</td></tr>`).join('')}</tbody></table>`:'<div class="empty">等待后端采样</div>'}</div>`;
+  const history=rows.some(r=>r.unsplit>0);
+  return `<div class="panel"><h3>${esc(title)}</h3>
+    ${history?'<p class="hint">旧版只记录后端合计。历史未拆分流量计入双向合计，上传和下载从升级后开始统计。</p>':''}
+    ${rows.length?`<div class="flow-scroll"><table>
+    <thead><tr><th>分组</th><th>后端名称</th><th class="num">↑ 上传</th><th class="num">↓ 下载</th>
+    ${history?'<th class="num">历史未拆分</th>':''}<th class="num">双向合计</th><th class="num">占比</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td>${esc(r.group_name||"已删除分组")}</td><td class="mono">${esc(r.name)}</td>
+    <td class="num">${flowValue(r.upload)}</td><td class="num">${flowValue(r.download)}</td>
+    ${history?`<td class="num">${flowValue(r.unsplit)}</td>`:''}<td class="num"><b>${fmtBytes(r.bytes)}</b></td>
+    <td class="num">${total?(100*r.bytes/total).toFixed(1)+'%':'—'}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">等待后端采样</div>'}</div>`;
 }
 function flowDays(flow={}) {
   const daily=new Map((flow.daily||[]).map(d=>[d.day,d]));
-  const totals=new Map((flow.totals||[]).map(d=>[d.day,d.bytes]));
+  const totals=new Map((flow.totals||[]).map(d=>[d.day,d]));
   const days=[...new Set([...daily.keys(),...totals.keys()])].sort().reverse();
-  return `<div class="panel"><h3>每日流量</h3>${days.length?`<table>
-    <thead><tr><th>日期</th><th>IPv4 入站</th><th>IPv6 入站</th><th>后端收发合计</th></tr></thead><tbody>
-    ${days.map(day=>{const d=daily.get(day);return `<tr><td>${esc(day)}${d?.partial?' · 部分采样':''}</td>
-      <td>${d?fmtBytes(d.v4):'—'}</td><td>${d?fmtBytes(d.v6):'—'}</td>
-      <td>${totals.has(day)?fmtBytes(totals.get(day)):'—'}</td></tr>`}).join('')}</tbody></table>`:'<div class="empty">等待采样</div>'}</div>`;
+  const cell=r=>r?`<td><b>${flowValue(r.bytes)}</b>${flowDirections(r)}${flowHistory(r)}</td>`:'<td>—</td>';
+  return `<div class="panel"><h3>每日流量</h3>${days.length?`<div class="flow-scroll"><table>
+    <thead><tr><th>日期</th><th>443 IPv4</th><th>443 IPv6</th><th>443 入口合计</th><th>SNI 后端合计</th></tr></thead><tbody>
+    ${days.map(day=>{const d=daily.get(day);return `<tr><td>${esc(day)}${d?.partial?'<div class="hint">部分采样</div>':''}</td>
+      ${['v4','v6',''].map(f=>cell(d&&entranceFlow([d],f))).join('')}${cell(totals.get(day))}</tr>`}).join('')}</tbody></table></div>`:'<div class="empty">等待采样</div>'}</div>`;
 }
 function trafficChecks(checks=[]) {
   const labels={waiting:'等待采样',warn:'差异较大',ok:'正常',stale:'采样过期'};
@@ -136,7 +172,7 @@ function viewTraffic() {
       <option value="90" ${state.trafficDays===90?'selected':''}>最近 90 天</option>
       <option value="365" ${state.trafficDays===365?'selected':''}>最近 1 年</option>
     </select>
-    <span class="hint">香港时间 · 443 只计用户上传。同一分组内按后端名称汇总收发量。</span>
+    <span class="hint">香港时间 · 上传从用户流向后端，下载从后端返回用户。443 入口与后端分别计量，两段无需相加。</span>
   </div>
   ${flowCards(flow)}
   ${trafficChecks(flow.checks)}

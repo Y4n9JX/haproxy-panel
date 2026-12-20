@@ -527,8 +527,9 @@ route('GET', '/api/events/poll', (req, res, p, url) => {
 route('GET', '/api/servers', (req, res) => {
   const rows = db.prepare('SELECT * FROM servers ORDER BY group_id, name').all();
   const today = require('./daily').dayOf(now());
-  const totals = new Map(db.prepare('SELECT server_id,sum(v4) v4,sum(v6) v6,max(partial) partial FROM split443 WHERE day=? GROUP BY server_id').all(today).map(x=>[x.server_id,x]));
-  const backends = new Map(db.prepare('SELECT server_id,sum(bytes) bytes,count(*) routes FROM backend443 WHERE day=? GROUP BY server_id').all(today).map(x=>[x.server_id,x]));
+  const {entranceSums,backendSums}=require('./ip-traffic');
+  const totals = new Map(db.prepare(`SELECT server_id,${entranceSums} FROM split443 WHERE day=? GROUP BY server_id`).all(today).map(x=>[x.server_id,x]));
+  const backends = new Map(db.prepare(`SELECT server_id,${backendSums},count(*) routes FROM backend443 WHERE day=? GROUP BY server_id`).all(today).map(x=>[x.server_id,x]));
   // 附加后端健康去抖状态（瞬时异常 vs 确认异常）
   json(res, 200, rows.map(r => ({ ...rowToServer(r), today443: totals.get(r.id) || null, backend443: backends.get(r.id) || null, health: scheduler.getHealth(r.id) })));
 });
