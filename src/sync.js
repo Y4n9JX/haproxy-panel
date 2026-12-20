@@ -3,6 +3,17 @@ const { db, now, uid, parseJson } = require('./db');
 const versions = require('./versions');
 const ssh = require('./ssh');
 const probe = require('./probe');
+const alert = require('./alert');
+const sshPublishing=new Set();
+function publishing(id){return sshPublishing.has(id);}
+function assertTarget(server) {
+  const current=db.prepare('SELECT group_id,enabled,sync_enabled,management_mode FROM servers WHERE id=?').get(server.id);
+  if (!current || !current.enabled || !current.sync_enabled || current.group_id!==server.group_id ||
+      current.management_mode!==server.management_mode) {
+    throw Object.assign(Error('服务器已移组、停用或变更管理模式，已取消旧任务'),{cancelled:true});
+  }
+}
+
 
 /** 服务器管理模式：ssh（中心主动连）/ probe（agent 主动连） */
 function modeOf(server) {
@@ -258,7 +269,9 @@ async function ensureEnvironment(server,group,check) {
     logSync({...log,status:'ok',message});
     return message;
   } catch (e) {
+    if(e.cancelled) throw e;
     logSync({...log,status:'error',message:e.message});
+    e.syncLogged=true;
     throw e;
   }
 }
@@ -268,6 +281,7 @@ async function probeEnsureHaproxy(server,group) {
     if (!probe.isProbeOnline(server)) throw Error('探针离线，已停止同步');
     const t=probe.createTask(server.id,'ensure_haproxy',{});
     const d=await probe.waitTask(t.id,Number(process.env.PROBE_ENSURE_TIMEOUT_MS || 30000));
+    if (d?.status==='skipped') throw Object.assign(Error(d.error || '任务已取消'),{cancelled:true});
     if (d?.status!=='ok' || d.result?.installed!==true || d.result.ok===false) {
       throw Error(d?.error || d?.result?.message || '未确认 HAProxy 安装成功，已停止同步');
     }
@@ -333,9 +347,11 @@ async function probeSyncServer(server, group, opts = {}) {
   // 与 SSH 模式保持一致：默认开启，ensureHaproxy===false 时跳过。
   let ensureMsg = '';
   if (!dryRun && opts.ensureHaproxy !== false) {
+    assertTarget(server);
     ensureMsg = await probeEnsureHaproxy(server, group);
   }
 
+  assertTarget(server);
   versions.saveVersion(server.id,remote,{source:'before-sync',message:'同步前的远端配置'});
   const task = probe.createTask(server.id, 'apply_config', {
     content: local,
@@ -346,6 +362,7 @@ async function probeSyncServer(server, group, opts = {}) {
   });
   const done = await probe.waitTask(task.id, Number(process.env.PROBE_APPLY_TIMEOUT_MS || 10 * 60 * 1000));
   if (!done) throw new Error('探针任务超时未回传');
+  if (done.status==='skipped') return {ok:true,skipped:true,message:done.error || '任务已取消'};
   if (done.status !== 'ok') {
     const msg = done.error || '探针执行失败';
     logSync({
@@ -412,24 +429,34 @@ async function checkRemote(serverId, opts = {}) {
 async function syncServer(serverId, opts = {}) {
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
   if (!server) throw new Error('server not found');
-  if (!opts.dryRun && !server.sync_enabled) {
-    return {ok:true,skipped:true,message:'该服务器已关闭配置同步'};
+  if ((!opts.dryRun && (!server.enabled || !server.sync_enabled)) ||
+      (opts.expectedGroup && opts.expectedGroup!==server.group_id)) {
+    return {ok:true,skipped:true,message:'已停用、已移组或已关闭配置同步'};
+  }
+  if (publishing(serverId)) throw Error('正在写入配置，请勿重复提交');
+  const guard={held:false};
+  function fail(message,logged=false) {
+    if (opts.dryRun) return;
+    db.prepare("UPDATE servers SET last_status='error',updated_at=? WHERE id=? AND group_id=?")
+      .run(now(),serverId,server.group_id);
+    if (!logged) logSync({serverId,serverName:server.name,groupId:server.group_id,action:'sync',status:'error',message});
+    try { alert.syncFailure(server,message,opts.automatic); }
+    catch(e) { console.error('[alert] 同步告警失败',e.message); }
   }
   try {
-    const result = await syncTarget(server, opts);
-    if (!opts.dryRun && !result.ok) markSyncFailed(serverId);
+    const result = await syncTarget(server,opts,guard);
+    if (!result.ok) fail(result.error,true);
     return result;
   } catch (e) {
-    if (!opts.dryRun) markSyncFailed(serverId);
+    if (e.cancelled) return {ok:true,skipped:true,message:e.message};
+    fail(e.message,e.syncLogged);
     throw e;
+  } finally {
+    if(guard.held) sshPublishing.delete(serverId);
   }
 }
 
-function markSyncFailed(serverId) {
-  db.prepare("UPDATE servers SET last_status='error',updated_at=? WHERE id=?").run(now(),serverId);
-}
-
-async function syncTarget(server,opts) {
+async function syncTarget(server,opts,guard) {
   const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(server.group_id);
   if (modeOf(server) === 'probe') return probeSyncServer(server, group, opts);
   const rendered = renderConfig(group, server);
@@ -462,10 +489,12 @@ async function syncTarget(server,opts) {
   // 同步前确保目标机已安装 haproxy（没有则安装发行版最新版）
   let ensureMsg = '';
   if (!dryRun && opts.ensureHaproxy !== false) {
+    assertTarget(server);
     ensureMsg=await ensureEnvironment(server,group,async()=>{
       const chk=await ssh.sshExec(server,'if command -v haproxy >/dev/null; then echo YES; else echo NO; fi');
       if (!chk.ok || !['YES','NO'].includes(chk.stdout.trim())) throw Error('HAProxy 环境检查失败');
       if (chk.stdout.trim()==='YES') return 'HAProxy 已安装';
+      assertTarget(server);
       const install=await ssh.sshExec(server,
         '( (apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy) || yum install -y haproxy || dnf install -y haproxy || apk add --no-cache haproxy ) && command -v haproxy',
         {timeout:600000});
@@ -488,15 +517,18 @@ async function syncTarget(server,opts) {
     if (!w.ok) throw Error('写入候选配置失败');
     const check=await ssh.sshCheckConfig(server,candidate);
     if (!check.ok) throw Error('候选配置校验失败，正式配置未变。'+check.output);
-    if (!db.prepare('SELECT sync_enabled FROM servers WHERE id=?').get(server.id)?.sync_enabled) {
-      return {ok:true,skipped:true,message:'该服务器已关闭配置同步'};
-    }
+    assertTarget(server);
+    if(publishing(server.id)) throw Error('正在写入配置，请勿重复提交');
+    sshPublishing.add(server.id);
+    guard.held=true;
     if (backupOk) versions.saveVersion(server.id,current.content,{source:'before-sync',message:'同步前的远端配置'});
     const commit=await ssh.sshExec(server,`test ! -L ${file} && ${prepare} && mv -f ${temp} ${file}`);
     if (!commit.ok) throw Error('备份或原子替换失败，请检查路径及文件权限');
   } catch(e) {
+    if(e.cancelled) throw e;
     logSync({serverId:server.id,serverName:server.name,groupId:server.group_id,groupName:group?.name,
       action:'sync',status:'error',message:e.message,changes:diff});
+    e.syncLogged=true;
     throw e;
   } finally { await ssh.sshExec(server,`rm -f ${temp}`).catch(()=>{}); }
   async function rollback() {
@@ -543,7 +575,7 @@ async function syncGroup(groupId, opts = {}) {
   const results = [];
   for (const s of servers) {
     try {
-      const r = await syncServer(s.id, opts);
+      const r = await syncServer(s.id, {...opts,expectedGroup:s.group_id});
       results.push({ server: s.name, ...r });
     } catch (e) {
       results.push({ server: s.name, ok: false, error: String(e.message) });
@@ -564,7 +596,7 @@ async function syncAll(opts = {}) {
   const results = [];
   for (const s of servers) {
     try {
-      const r = await syncServer(s.id, opts);
+      const r = await syncServer(s.id, {...opts,expectedGroup:s.group_id});
       results.push({ server: s.name, ...r });
     } catch (e) {
       results.push({ server: s.name, ok: false, error: String(e.message) });
@@ -578,7 +610,7 @@ async function syncAll(opts = {}) {
 }
 
 module.exports = {
-  renderConfig, buildContext, mergeVars, previewConfig,
+  assertTarget, publishing, renderConfig, buildContext, mergeVars, previewConfig,
   checkRemote, syncServer, syncGroup, syncAll, diffSummary, normalize, logSync,
   modeOf, probeCheckRemote, probeSyncServer, probeReadConfig, probeTestServer,
 };

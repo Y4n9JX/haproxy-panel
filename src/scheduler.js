@@ -98,16 +98,7 @@ async function runAutoSync() {
     const servers = db.prepare('SELECT COUNT(*) c FROM servers WHERE group_id = ? AND enabled = 1 AND sync_enabled = 1').get(g.id).c;
     if (!servers) continue;
     try {
-      const r = await sync.syncGroup(g.id, { skipUnchanged: true, reload: true });
-      const failed = (r.results || []).filter(x => !x.ok);
-      if (failed.length) {
-        alert.raiseAlert({
-          type: 'auto_sync_partial', level: 'warning',
-          serverName: '', groupId: g.id,
-          message: `分组「${g.name}」自动同步部分失败（${failed.length}/${(r.results || []).length} 台）`,
-          detail: failed.map(x => `${x.server}: ${x.error || '未知错误'}`).join('\n').slice(0, 2000),
-        });
-      }
+      await sync.syncGroup(g.id, { skipUnchanged: true, reload: true, automatic:true });
     } catch (e) {
       console.error('[scheduler] 分组自动同步异常:', e.name, e.message);
     }

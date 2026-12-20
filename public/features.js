@@ -87,14 +87,18 @@ function entranceFlow(rows,family='') {
     const amounts=keys.map(k=>flowSum(rows,k+suffix));
     return amounts.every(Number.isFinite)?amounts.reduce((a,b)=>a+b,0):null;
   };
-  const upload=sum(''),download=sum('_down');
+  const extra=key=>family?0:(flowSum(rows,key)||0);
+  const add=(n,x)=>n==null?null:n+x;
+  const upload=add(sum(''),extra('unknown_up')),download=add(sum('_down'),extra('unknown_down'));
   return {upload,download,bytes:upload==null||download==null?null:upload+download,
+    ip_gap:!family && rows.some(d=>d.ip_gap),unclassified:extra('unknown_up')+extra('unknown_down'),
     down_partial:rows.some(d=>d.down_partial)};
 }
 function backendFlow(rows) {
   return Object.fromEntries(['upload','download','bytes','unsplit'].map(k=>[k,flowSum(rows,k)]));
 }
 function flowHistory(r) {
+  if (r.ip_gap) return '<div class="hint">跨重载采样缺口 · 未分 IP '+fmtBytes(r.unclassified)+'</div>';
   if (r.unsplit>0) return `<div class="hint">含历史未拆分 ${fmtBytes(r.unsplit)}</div>`;
   return r.down_partial?'<div class="hint">部分历史下载缺失</div>':'';
 }
@@ -137,23 +141,24 @@ function flowDays(flow={}) {
       ${['v4','v6',''].map(f=>cell(d&&entranceFlow([d],f))).join('')}${cell(totals.get(day))}</tr>`}).join('')}</tbody></table></div>`:'<div class="empty">等待采样</div>'}</div>`;
 }
 function trafficChecks(checks=[]) {
-  const labels={incomplete:'IP 采样不完整',waiting:'等待采样',warn:'差异较大',ok:'正常',stale:'采样过期'};
+  const labels={gap:'当日 IP 采样有缺口',incomplete:'IP 采样不完整',waiting:'等待采样',warn:'差异较大',ok:'正常',stale:'采样过期'};
   const rows=checks.map(r=>{
     const a=r.audit||{};
     const status=Date.now()-Date.parse(r.sampled_at)>60000?'stale':a.status==='ok'&&!a.pairs?'waiting':a.status||'waiting';
     return {...r,a,status};
   });
   const warn=rows.filter(r=>r.status==='warn').length;
+  const gaps=rows.filter(r=>r.status==='gap').length;
   const ok=rows.filter(r=>r.status==='ok').length;
   const groups=new Map(state.groups.map(g=>[g.id,g.name]));
-  return `<details class="panel" ${warn?'open':''}>
-    <summary style="cursor:pointer">443 三方流量核对 · 正常 ${ok} 台 · <span style="color:${warn?'#e6a23c':'inherit'}">差异较大 ${warn} 台</span> · 待核对 ${rows.length-ok-warn} 台</summary>
+  return `<details class="panel" ${warn||gaps?'open':''}>
+    <summary style="cursor:pointer">443 三方流量核对 · 正常 ${ok} 台 · <span style="color:${warn?'#e6a23c':'inherit'}">差异较大 ${warn} 台</span> · 当日有缺口 ${gaps} 台 · 待核对 ${rows.length-ok-warn-gaps} 台</summary>
     <p class="hint">最近 4 个采样间隔，逐对核对 IPv4 + IPv6、入口和后端的上传与下载，展示最大异常差额。任一方向或双向合计差额达到 1 MiB 且对应比例超过 5% 时提示。重载后重新采样。</p>
     <div style="overflow:auto"><table><thead><tr><th>分组</th><th>服务器</th><th>状态</th><th>核对明细</th><th>差额</th><th>差异率</th><th>最近采样</th></tr></thead>
     <tbody>${rows.map(({name,group_id,status,a,sampled_at})=>{
-      const ready=status==='warn'||status==='ok';
+      const ready=status==='warn'||status==='ok'||status==='gap';
       return `<tr><td>${esc(groups.get(group_id)||'—')}</td><td>${esc(name)}</td>
-        <td style="color:${status==='warn'?'#e6a23c':'inherit'}">${labels[status]}</td>
+        <td style="color:${status==='warn'||status==='gap'?'#e6a23c':'inherit'}">${labels[status]}</td>
         <td>${ready?(a.pairs||[]).map(p=>esc(p.label)+(p.directions?.length?' · '+esc(p.directions.join('/'))+'异常':'')+' '+fmtBytes(p.errors)+' ('+p.pct.toFixed(2)+'%)').join('<br>'):'—'}</td>
         <td>${ready?fmtBytes(a.errors):'—'}</td><td>${ready?a.pct.toFixed(2)+'%':'—'}</td>
         <td>${esc(new Date(sampled_at).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}))}</td></tr>`;
@@ -364,32 +369,39 @@ window.batchHap = async function (action) {
     // 逐台调用（逐台返回结果更清晰）
     const results = [];
     for (const id of ids) {
-      const r = await apiPost('/api/servers/' + id + '/haproxy', { action });
-      results.push({ id, ok: !!r.ok, message: r && r.message });
+      const r = await apiPost('/api/servers/' + id + '/haproxy', { action,batch:true });
+      results.push({ id, ok: !!r.ok, skipped:!!r.skipped, message: r.message });
     }
-    const okc = results.filter(x => x.ok).length;
-    document.querySelector('#b-result').textContent = '完成 ' + okc + '/' + results.length;
-    toast('批量' + verb + '完成：成功 ' + okc + '/' + results.length, okc === results.length ? 'ok' : 'err');
+    const message=batchSummary({results});
+    const el=document.querySelector('#b-result');
+    if(el) el.textContent=message.text;
+    toast('批量'+verb+' · '+message.text,message.type);
     state.selected.clear(); await loadAll(); render();
   } catch (e) {
     const el = document.querySelector('#b-result'); if (el) el.textContent = '失败: ' + e.message;
     toast(e.message, 'err');
   }
 };
+function batchSummary(r) {
+  const rows=r.results||[];
+  const total=r.total??r.count??rows.length;
+  const skipped=rows.filter(x=>x.skipped).length;
+  const done=Array.isArray(r.results)?rows.filter(x=>x.ok&&!x.skipped).length:(r.count??0);
+  const failed=total-done-skipped;
+  const text=skipped||failed?`完成 ${done} 台，跳过 ${skipped} 台，失败 ${failed} 台`:`完成 ${done}/${total}`;
+  return {text,type:failed?'err':skipped?'warn':'ok'};
+}
 window.batchAction = async function (action) {
   if (action === 'delete' && !confirm(`确定删除选中的 ${state.selected.size} 台服务器？此操作不可恢复。`)) return;
   if (action === 'sync' && !confirm(`同步选中的 ${state.selected.size} 台服务器？已关闭同步或配置无变化的服务器将跳过。`)) return;
-  if (action === 'reload' && !confirm(`对选中的 ${state.selected.size} 台服务器执行平滑重载？现有连接不会中断。`)) return;
+  if (action === 'reload' && !confirm(`对选中的 ${state.selected.size} 台服务器执行平滑重载？已停用或关闭同步的节点将跳过。`)) return;
   document.querySelector('#b-result').textContent = '执行中…';
   try {
     const r = await apiPost('/api/servers/batch', { ids: [...state.selected], action });
-    const okc = (r.results || []).filter(x => x.ok).length;
-    const total = r.total ?? r.count ?? (r.results || []).length;
-    const skipped=(r.results||[]).filter(x=>x.skipped).length;
-    const message=skipped ? `完成 ${okc-skipped} 台，跳过 ${skipped} 台，失败 ${total-okc} 台` : `完成 ${okc}/${total}`;
+    const message=batchSummary(r);
     const result=document.querySelector('#b-result');
-    if (result) result.textContent=message;
-    toast(message, okc === total ? 'ok' : 'err');
+    if (result) result.textContent=message.text;
+    toast(message.text,message.type);
     if (action === 'delete') state.selected.clear();
     await loadAll(); render();
   } catch (e) {

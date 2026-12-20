@@ -39,6 +39,7 @@ const ALERT_KEYS = {
   webhook: 'alert_webhook',
   enabled: 'alert_enabled',
   offline: 'alert_offline_enabled',
+  offlineMinutes: 'alert_offline_minutes',
   backend: 'alert_backend_enabled',
   syncFail: 'alert_sync_fail_enabled',
   debounce: 'alert_debounce_minutes',
@@ -53,7 +54,7 @@ function alertSettings() {
     enabled: getSetting(ALERT_KEYS.enabled, '1') === '1',
     webhook: getSetting(ALERT_KEYS.webhook, ''),
     offline: getSetting(ALERT_KEYS.offline, '1') === '1',
-    offline_minutes: OFFLINE_MINUTES,
+    offline_minutes: Number(getSetting(ALERT_KEYS.offlineMinutes,String(OFFLINE_MINUTES))) || 10,
     backend: getSetting(ALERT_KEYS.backend, '1') === '1',
     syncFail: getSetting(ALERT_KEYS.syncFail, '1') === '1',
     debounce: Number(getSetting(ALERT_KEYS.debounce, '5')) || 5,
@@ -71,7 +72,10 @@ function saveAlertSettings(obj) {
   const offlineVal = pick('offline');
   const syncFailVal = pick('syncFail', 'sync_fail');
   const cooldownVal = pick('cooldown', 'cooldown_minutes');
+  const minutes = Number(pick('offline_minutes','offlineMinutes') ?? s.offline_minutes);
+  if (!Number.isSafeInteger(minutes) || minutes<1) throw Error('离线阈值须为正整数分钟');
   const next = {
+    offline_minutes:minutes,
     enabled: pick('enabled') === undefined ? s.enabled : !!pick('enabled'),
     webhook: pick('webhook') === undefined ? s.webhook : String(pick('webhook') || '').trim(),
     offline: offlineVal === undefined ? s.offline : !!offlineVal,
@@ -82,6 +86,7 @@ function saveAlertSettings(obj) {
   };
   setSetting(ALERT_KEYS.enabled, next.enabled ? '1' : '0');
   setSetting(ALERT_KEYS.webhook, next.webhook);
+  setSetting(ALERT_KEYS.offlineMinutes,String(next.offline_minutes));
   setSetting(ALERT_KEYS.offline, next.offline ? '1' : '0');
   setSetting(ALERT_KEYS.backend, next.backend ? '1' : '0');
   setSetting(ALERT_KEYS.syncFail, next.syncFail ? '1' : '0');
@@ -166,4 +171,12 @@ function shouldRaise(key, cooldownMin) {
   return true;
 }
 
-module.exports = { audit, alertSettings, saveAlertSettings, raiseAlert, listAlerts, clearAlerts, shouldRaise, ALERT_KEYS };
+function syncFailure(server,message,automatic=false) {
+  const cfg=alertSettings();
+  if(!cfg.enabled || !cfg.syncFail || !shouldRaise('sync:'+server.id,cfg.cooldown)) return;
+  raiseAlert({type:automatic?'auto_sync_partial':'sync_failed',serverId:server.id,serverName:server.name,
+    groupId:server.group_id,message:(automatic?'自动同步失败':'同步失败')+' · '+server.name,
+    detail:String(message || '执行失败').slice(0,500)});
+}
+
+module.exports = { syncFailure, audit, alertSettings, saveAlertSettings, raiseAlert, listAlerts, clearAlerts, shouldRaise, ALERT_KEYS };

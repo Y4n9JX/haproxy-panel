@@ -321,6 +321,24 @@ if (!db.prepare('PRAGMA table_info(split443)').all().some(c=>c.name==='v4_down')
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
 for (const table of ['split443','backend443']) ensureColumn(table,'estimated','INTEGER NOT NULL DEFAULT 0');
+for(const name of ['unknown_up','unknown_down','ip_gap']) ensureColumn('split443',name,'INTEGER NOT NULL DEFAULT 0');
+// Keep traffic and names, never connection credentials, after cascading deletions.
+db.exec(`CREATE TABLE IF NOT EXISTS retired_servers(id TEXT PRIMARY KEY,name TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS retired_groups(id TEXT PRIMARY KEY,name TEXT NOT NULL);
+  CREATE TRIGGER IF NOT EXISTS remember_group BEFORE DELETE ON groups BEGIN
+    INSERT OR REPLACE INTO retired_groups VALUES(OLD.id,OLD.name);
+  END;
+  CREATE TRIGGER IF NOT EXISTS remember_server BEFORE DELETE ON servers BEGIN
+    INSERT OR REPLACE INTO retired_servers VALUES(OLD.id,OLD.name);
+  END;`);
+for(const table of ['ip_traffic_daily','split443','backend443']){
+  db.exec(`CREATE TABLE IF NOT EXISTS retired_${table} AS SELECT * FROM ${table} WHERE 0;
+    CREATE INDEX IF NOT EXISTS idx_retired_${table}_day ON retired_${table}(day);
+    CREATE VIEW IF NOT EXISTS history_${table} AS SELECT * FROM ${table} UNION ALL SELECT * FROM retired_${table};
+    CREATE TRIGGER IF NOT EXISTS archive_${table} BEFORE DELETE ON servers BEGIN
+      INSERT INTO retired_${table} SELECT * FROM ${table} WHERE server_id=OLD.id;
+    END;`);
+}
 ensureColumn('daily_stats','scope443','INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE TABLE IF NOT EXISTS daily_pre443 AS SELECT * FROM daily_stats WHERE 0');
 ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");
@@ -338,6 +356,17 @@ ensureColumn('servers', 'stats_at', 'TEXT');
 ensureColumn('servers', 'ip_baseline', 'TEXT');
 ensureColumn('servers', 'sync_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('probe_tasks', 'deadline_at', 'TEXT');
+// Includes reassignment by group enrollment and tasks surviving panel restarts.
+db.exec(`CREATE TRIGGER IF NOT EXISTS guard_assignment BEFORE UPDATE OF group_id,enabled,sync_enabled ON servers
+  WHEN OLD.group_id<>NEW.group_id OR (OLD.enabled AND NOT NEW.enabled) OR (OLD.sync_enabled AND NOT NEW.sync_enabled)
+  BEGIN
+    SELECT RAISE(ABORT,'任务执行中，请完成后再移动或停用服务器')
+      WHERE EXISTS(SELECT 1 FROM probe_tasks WHERE server_id=OLD.id AND status='running'
+        AND kind IN ('apply_config','ensure_haproxy','reload','haproxy_manage'));
+    UPDATE probe_tasks SET status='skipped',error='服务器分组或启用状态已变更',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      WHERE server_id=OLD.id AND status='pending' AND
+        (kind IN ('apply_config','ensure_haproxy','reload','haproxy_manage') OR (kind='upgrade' AND NOT NEW.enabled));
+  END;`);
 ensureColumn('servers', 'haproxy_installed', 'INTEGER DEFAULT 0');
 ensureColumn('servers', 'haproxy_version', "TEXT DEFAULT ''");
 ensureColumn('groups', 'template_id', "TEXT DEFAULT ''");

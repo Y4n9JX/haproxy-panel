@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.17.0';
+const AGENT_VERSION = '1.18.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -57,6 +57,9 @@ function parseArgs(argv) {
 }
 
 // Local destination counters, shared by IPv4, IPv6 and dual-stack binds.
+function workerPid(text) {
+  return text.match(/^Pid:\s*(\d+)/m)?.[1] || '';
+}
 function parseDestinationStats(text) {
   const header = text.match(/^# table: hp_panel_dst443, type: ipv6, size:(\d+), used:(\d+)/m);
   if (!header) return { status: 'disabled' };
@@ -70,8 +73,7 @@ function parseDestinationStats(text) {
     rows.push({ ip, family, in_bytes: Number(match[2]), out_bytes: Number(match[3]) });
   }
   if (rows.length !== Number(header[2])) return { status:'incomplete' };
-  const pid = text.match(/^Pid:\s*(\d+)/m);
-  return { status: rows.length >= Number(header[1]) ? 'full' : 'ok', pid: pid?.[1] || '', rows };
+  return { status: rows.length >= Number(header[1]) ? 'full' : 'ok', pid: workerPid(text), rows };
 }
 
 function readDestinationStats(endpoint) {
@@ -199,7 +201,9 @@ function trafficQueue(root, owner) {
   function append(stats,reason) {
     const prev=last?.stats;
     const seq=Math.max(Date.now(),(last?.seq||0)+1);
-    const changed=prev?.destinations?.pid && stats.destinations?.pid && prev.destinations.pid!==stats.destinations.pid;
+    const oldPid=prev?.haproxy_pid || prev?.destinations?.pid;
+    const pid=stats.haproxy_pid || stats.destinations?.pid;
+    const changed=oldPid && pid && oldPid!==pid;
     const delta={};
     for (const k of ['in_bytes','out_bytes','backend_in_bytes','backend_out_bytes']) {
       delta[k]=!prev?null:changed||stats[k]<prev[k]?stats[k]:stats[k]-prev[k];
@@ -240,7 +244,7 @@ function trafficQueue(root, owner) {
 }
 
 if (require.main !== module) {
-  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6, traffic443, trafficQueue, handleTask };
+  module.exports = { workerPid, parseDestinationStats, readDestinationStats, detectHostIPv6, traffic443, trafficQueue, handleTask };
   return;
 }
 
@@ -722,8 +726,8 @@ function hasBin(cmd) {
 /** 通过 unix socket 读取 haproxy show stat */
 function readStatUnix(sock) {
   const cmds = [];
-  if (hasBin('socat')) cmds.push("printf 'show stat\\n' | socat -T5 - UNIX-CONNECT:" + sock);
-  if (hasBin('nc')) cmds.push("printf 'show stat\\n' | nc -U -w 5 " + sock);
+  if (hasBin('socat')) cmds.push("printf 'show info;show stat\\n' | socat -T5 - UNIX-CONNECT:" + sock);
+  if (hasBin('nc')) cmds.push("printf 'show info;show stat\\n' | nc -U -w 5 " + sock);
   for (const c of cmds) {
     try {
       const out = execFileSync('sh', ['-c', c], { encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
@@ -744,7 +748,7 @@ function readStatTcp(addr) {
   if (!hasBin('nc')) return '';
   const host = addr.split(':')[0];
   const port = addr.split(':')[1];
-  const cmd = "printf 'show stat\\n' | nc -w 5 " + host + " " + port;
+  const cmd = "printf 'show info;show stat\\n' | nc -w 5 " + host + " " + port;
   try {
     const out = execFileSync('sh', ['-c', cmd], { encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
     if (out && out.indexOf('pxname') !== -1) return out;
@@ -865,6 +869,7 @@ function collectStats(source = {}, config) {
     return { ok: false, error: hint };
   }
 
+  const haproxy_pid=workerPid(text);
   const rows = parseStatCsv(text);
   if (!rows.length) return { ok: false, error: 'show stat 无数据' };
 
@@ -966,7 +971,7 @@ function collectStats(source = {}, config) {
   return {
     ok: true,
     ts: new Date().toISOString(),
-    ...entrance,
+    ...entrance, haproxy_pid,
     srv_up: srvUp, srv_down: srvDown, srv_total: srvTotal,
     abnormal_total: abnormalTotal,
     warning_total: warningTotal,

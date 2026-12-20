@@ -538,6 +538,7 @@ function viewServers() {
     const sum = groupSummary(ss);
     const measured=ss.map(s=>s.today443).filter(Boolean);
     const amount=k=>flowValue(entranceFlow(measured,k).bytes);
+    const unclassified=entranceFlow(measured).unclassified;
     const backendTotals=ss.map(s=>s.backend443).filter(Boolean);
     const health = sum.total
       ? (sum.down > 0
@@ -553,7 +554,7 @@ function viewServers() {
             <b>${esc(g.name)}</b>
             <span class="tag">${sum.count} 台</span>
             <span class="tag ${sum.online === sum.count ? 'ok' : (sum.online ? 'warn' : 'err')}">在线 ${sum.online}/${sum.count}</span>
-            <span class="hint">今日 443 双向　IPv4 ${amount('v4')} · IPv6 ${amount('v6')}　后端 ${backendTotals.length?fmtBytes(backendTotals.reduce((n,d)=>n+d.bytes,0)):'—'} · 已采集 ${measured.length}/${ss.length}</span>
+            <span class="hint">今日 443 双向　IPv4 ${amount('v4')} · IPv6 ${amount('v6')}${unclassified?' · 未分 IP '+fmtBytes(unclassified):''}　后端 ${backendTotals.length?fmtBytes(backendTotals.reduce((n,d)=>n+d.bytes,0)):'—'} · 已采集 ${measured.length}/${ss.length}</span>
             ${health}
             <span class="grp-ops" onclick="event.stopPropagation()">
               ${g.id === '__orphan__' ? '' : `<button class="btn sm" onclick="openGroup('${esc(g.id)}')">管理</button>

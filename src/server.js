@@ -604,6 +604,16 @@ route('POST', '/api/servers/inspect', async (req, res) => {
   });
 });
 
+// All writes in a server edit, including template import, commit together.
+function writeServer(fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result=fn();
+    db.exec('COMMIT');
+    return result;
+  } catch(e) { db.exec('ROLLBACK'); throw e; }
+}
+
 route('POST', '/api/servers', async (req, res) => {
   const b = await readBody(req);
   const mode = b.management_mode === 'ssh' ? 'ssh' : 'probe';
@@ -630,35 +640,39 @@ route('POST', '/api/servers', async (req, res) => {
         group_name: g.name,
       });
     }
-    db.prepare('UPDATE groups SET template = ?, updated_at = ? WHERE id = ?').run(b.template, now(), g.id);
     importResult = { group_id: g.id, group_name: g.name, overwritten: exists };
   }
 
-  const id = uid();
-  db.prepare(`INSERT INTO servers (id,group_id,name,host,ssh_port,username,auth_type,key_path,password_enc,config_path,service_name,reload_cmd,check_cmd,vars,extra_config,enabled,sync_enabled,management_mode,created_at,updated_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, b.group_id, b.name, b.host || '', b.ssh_port || 22, b.username || '', b.auth_type || 'key',
-      b.key_path || '', mode === 'ssh' ? encryptSecret(b.password || '') : '', b.config_path || '/etc/haproxy/haproxy.cfg',
-      b.service_name || 'haproxy', b.reload_cmd || '', b.check_cmd || '', JSON.stringify(b.vars || {}),
-      b.extra_config || '', b.enabled === false ? 0 : 1, b.sync_enabled === false ? 0 : 1, mode, now(), now());
+  const saved = writeServer(()=>{
+    if (importResult) db.prepare('UPDATE groups SET template=?,updated_at=? WHERE id=?')
+      .run(b.template,now(),importResult.group_id);
+    const id = uid();
+    db.prepare(`INSERT INTO servers (id,group_id,name,host,ssh_port,username,auth_type,key_path,password_enc,config_path,service_name,reload_cmd,check_cmd,vars,extra_config,enabled,sync_enabled,management_mode,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, b.group_id, b.name, b.host || '', b.ssh_port || 22, b.username || '', b.auth_type || 'key',
+        b.key_path || '', mode === 'ssh' ? encryptSecret(b.password || '') : '', b.config_path || '/etc/haproxy/haproxy.cfg',
+        b.service_name || 'haproxy', b.reload_cmd || '', b.check_cmd || '', JSON.stringify(b.vars || {}),
+        b.extra_config || '', b.enabled === false ? 0 : 1, b.sync_enabled === false ? 0 : 1, mode, now(), now());
 
-  const out = rowToServer(db.prepare('SELECT * FROM servers WHERE id = ?').get(id));
+    const out = rowToServer(db.prepare('SELECT * FROM servers WHERE id = ?').get(id));
 
-  // 探针模式：自动生成一次性安装 Token，前端展示安装命令
-  if (mode === 'probe') {
-    probe.ensureProbeKey(id);
-    const panelUrl = String(b.panel_url || process.env.PUBLIC_PANEL_URL || '').trim();
-    const inst = probe.createInstallToken(id, panelUrl);
-    out.install = {
-      token: inst.token,
-      expires_at: inst.expires_at,
-      ttl_minutes: inst.ttl_minutes,
-      panel_url: panelUrl,
-    };
-  }
+    // 探针模式：自动生成一次性安装 Token，前端展示安装命令
+    if (mode === 'probe') {
+      probe.ensureProbeKey(id);
+      const panelUrl = String(b.panel_url || process.env.PUBLIC_PANEL_URL || '').trim();
+      const inst = probe.createInstallToken(id, panelUrl);
+      out.install = {
+        token: inst.token,
+        expires_at: inst.expires_at,
+        ttl_minutes: inst.ttl_minutes,
+        panel_url: panelUrl,
+      };
+    }
 
-  if (importResult) out.import = importResult;
-  json(res, 201, out);
+    if (importResult) out.import = importResult;
+    return out;
+  });
+  json(res, 201, saved);
 });
 
 route('GET', '/api/servers/:id', (req, res, p) => {
@@ -668,9 +682,11 @@ route('GET', '/api/servers/:id', (req, res, p) => {
 });
 
 route('PUT', '/api/servers/:id', async (req, res, p) => {
+  const b = await readBody(req);
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });
-  const b = await readBody(req);
+  if ((b.group_id && b.group_id!==s.group_id || b.enabled===false || b.sync_enabled===false) && sync.publishing(s.id))
+    return json(res,409,{error:'正在写入配置，请稍后再移动或停用'});
   // 导入远端配置作为分组模板（可选）
   let importResult = null;
   if (b.import_config && typeof b.template === 'string' && b.template.trim()) {
@@ -685,7 +701,6 @@ route('PUT', '/api/servers/:id', async (req, res, p) => {
         group_name: g.name,
       });
     }
-    db.prepare('UPDATE groups SET template = ?, updated_at = ? WHERE id = ?').run(b.template, now(), g.id);
     importResult = { group_id: g.id, group_name: g.name, overwritten: exists };
   }
 
@@ -701,29 +716,29 @@ route('PUT', '/api/servers/:id', async (req, res, p) => {
     }
   }
   const newMode = b.management_mode === 'ssh' ? 'ssh' : (b.management_mode === 'probe' ? 'probe' : s.management_mode);
-  db.prepare(`UPDATE servers SET group_id=?,name=?,host=?,ssh_port=?,username=?,auth_type=?,key_path=?,password_enc=?,
-              config_path=?,service_name=?,reload_cmd=?,check_cmd=?,vars=?,extra_config=?,enabled=?,sync_enabled=?,management_mode=?,updated_at=? WHERE id=?`)
-    .run(b.group_id ?? s.group_id, b.name ?? s.name, b.host ?? s.host, b.ssh_port ?? s.ssh_port,
-      b.username ?? s.username, b.auth_type ?? s.auth_type, b.key_path ?? s.key_path,
-      b.password !== undefined ? encryptSecret(b.password) : s.password_enc,
-      b.config_path ?? s.config_path, b.service_name ?? s.service_name, b.reload_cmd ?? s.reload_cmd,
-      b.check_cmd ?? s.check_cmd, b.vars !== undefined ? JSON.stringify(b.vars) : s.vars,
-      b.extra_config ?? s.extra_config, b.enabled !== undefined ? (b.enabled ? 1 : 0) : s.enabled,
-      b.sync_enabled === undefined ? s.sync_enabled : Number(!!b.sync_enabled), newMode, now(), p.id);
-  if (b.sync_enabled === false) {
-    db.prepare(`UPDATE probe_tasks SET status='skipped',error='已关闭配置同步',updated_at=?
-      WHERE server_id=? AND status='pending' AND kind IN ('ensure_haproxy','apply_config')`).run(now(),p.id);
-  }
-
-  // 探针模式下不保存 SSH 凭据
-  if (newMode === 'probe') {
-    db.prepare("UPDATE servers SET password_enc = '' WHERE id = ?").run(p.id);
-  }
-  // 切换到探针模式时，确保有可用 probe_key
-  if (newMode === 'probe' && !s.probe_key) {
-    probe.ensureProbeKey(p.id);
-  }
-  json(res, 200, rowToServer(db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id)));
+  const saved = writeServer(()=>{
+    if (importResult) db.prepare('UPDATE groups SET template=?,updated_at=? WHERE id=?')
+      .run(b.template,now(),importResult.group_id);
+    db.prepare(`UPDATE servers SET group_id=?,name=?,host=?,ssh_port=?,username=?,auth_type=?,key_path=?,password_enc=?,
+                config_path=?,service_name=?,reload_cmd=?,check_cmd=?,vars=?,extra_config=?,enabled=?,sync_enabled=?,management_mode=?,updated_at=? WHERE id=?`)
+      .run(targetGroup, targetName, b.host ?? s.host, b.ssh_port ?? s.ssh_port,
+        b.username ?? s.username, b.auth_type ?? s.auth_type, b.key_path ?? s.key_path,
+        b.password !== undefined ? encryptSecret(b.password) : s.password_enc,
+        b.config_path ?? s.config_path, b.service_name ?? s.service_name, b.reload_cmd ?? s.reload_cmd,
+        b.check_cmd ?? s.check_cmd, b.vars !== undefined ? JSON.stringify(b.vars) : s.vars,
+        b.extra_config ?? s.extra_config, b.enabled !== undefined ? (b.enabled ? 1 : 0) : s.enabled,
+        b.sync_enabled === undefined ? s.sync_enabled : Number(!!b.sync_enabled), newMode, now(), p.id);
+    // 探针模式下不保存 SSH 凭据
+    if (newMode === 'probe') {
+      db.prepare("UPDATE servers SET password_enc = '' WHERE id = ?").run(p.id);
+    }
+    // 切换到探针模式时，确保有可用 probe_key
+    if (newMode === 'probe' && !s.probe_key) {
+      probe.ensureProbeKey(p.id);
+    }
+    return rowToServer(db.prepare('SELECT * FROM servers WHERE id=?').get(p.id));
+  });
+  json(res, 200, saved);
 });
 
 // ---- 流量统计 ----
@@ -825,9 +840,10 @@ route('POST', '/api/servers/:id/upgrade-agent', async (req, res, p) => {
 
 route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
   if (!requireAdmin(req, res)) return;
+  const b = await readBody(req).catch(() => ({}));
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });
-  const b = await readBody(req).catch(() => ({}));
+  if (b.batch && (!s.enabled || !s.sync_enabled)) return json(res,200,{ok:true,skipped:true,message:'已停用或不参与同步'});
   const action = String(b.action || 'install');
   if (action !== 'install' && action !== 'uninstall') {
     return json(res, 400, { error: 'action 必须是 install 或 uninstall' });
@@ -844,6 +860,7 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
       });
       const done = await probe.waitTask(task.id, Number(process.env.PROBE_HA_TIMEOUT_MS || 600000));
       if (!done) return json(res, 200, { ok: false, message: '探针未响应（可能离线）' });
+      if (done.status==='skipped') return json(res,200,{ok:true,skipped:true,message:done.error});
       if (done.status !== 'ok') {
         sync.logSync({
           serverId: s.id, serverName: s.name, groupId: s.group_id,
@@ -1014,7 +1031,12 @@ route('POST', '/api/groups/:id/reload', async (req, res, p) => {
   const graceful = b.graceful !== false;
   const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? AND enabled = 1 AND sync_enabled = 1 ORDER BY name').all(p.id);
   const results = [];
-  for (const s of servers) {
+  for (const selected of servers) {
+    const s=db.prepare('SELECT * FROM servers WHERE id=?').get(selected.id);
+    if (!s || !s.enabled || !s.sync_enabled || s.group_id!==selected.group_id) {
+      results.push({id:selected.id,server:selected.name,ok:true,skipped:true,message:'已停用、已移组或不参与操作'});
+      continue;
+    }
     try {
       const mode = sync.modeOf(s);
       if (mode === 'probe') {
@@ -1023,7 +1045,7 @@ route('POST', '/api/groups/:id/reload', async (req, res, p) => {
         const done = await probe.waitTask(task.id, Number(process.env.PROBE_RELOAD_TIMEOUT_MS || 60000));
         results.push({
           id: s.id, server: s.name,
-          ok: !!(done && done.status === 'ok'),
+          ok: ['ok','skipped'].includes(done?.status), skipped: done?.status==='skipped',
           message: done ? (done.result?.message || done.error || '') : '探针未响应',
         });
       } else {
@@ -1070,7 +1092,8 @@ route('GET', '/api/alerts/settings', (req, res) => {
 route('PUT', '/api/alerts/settings', async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const b = await readBody(req).catch(() => ({}));
-  const next = alert.saveAlertSettings(b);
+  let next;
+  try { next=alert.saveAlertSettings(b); } catch(e) { return json(res,400,{error:e.message}); }
   audit(req, 'alert_settings_update', { targetType: 'system', detail: '更新告警设置' });
   json(res, 200, next);
 });
@@ -1131,9 +1154,10 @@ route('POST', '/api/servers/:id/versions/:vid/rollback', async (req, res, p) => 
   if (!v) return json(res, 404, { error: 'not found' });
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
   if (!s) return json(res, 404, { error: 'server not found' });
-  if (!s.sync_enabled) return json(res,409,{error:'该服务器已关闭配置同步'});
+  if (!s.enabled || !s.sync_enabled) return json(res,409,{error:'该服务器已关闭配置同步'});
   try {
     const before = await sync.probeReadConfig(s,Number(process.env.PROBE_READ_TIMEOUT_MS || 20000),true);
+    sync.assertTarget(s);
     versions.saveVersion(s.id,before.content,{source:'before-rollback',message:'回滚前的远端配置'});
     // 探针模式下最安全的做法是走 apply_config 任务：校验候选配置 + 替换 + reload
     const task = probe.createTask(s.id, 'apply_config', {
@@ -1221,7 +1245,7 @@ route('DELETE', '/api/templates/:id', (req, res, p) => {
 // ============================================================
 route('POST', '/api/servers/batch', async (req, res) => {
   const b = await readBody(req).catch(() => ({}));
-  const ids = Array.isArray(b.ids) ? b.ids.map(String).filter(Boolean) : [];
+  const ids = Array.isArray(b.ids) ? [...new Set(b.ids.map(String).filter(Boolean))] : [];
   const action = String(b.action || '').trim();
   if (!ids.length) return json(res, 400, { error: '请先选择服务器' });
   const servers = ids.map(id => db.prepare('SELECT * FROM servers WHERE id = ?').get(id)).filter(Boolean);
@@ -1236,6 +1260,7 @@ route('POST', '/api/servers/batch', async (req, res) => {
     const failed = [];
     for (const s of servers) {
       try {
+        if (sync.publishing(s.id)) throw Error('正在写入配置，请稍后再移动');
         let newName = s.name;
         let i = 2;
         while (db.prepare('SELECT 1 FROM servers WHERE group_id = ? AND name = ? AND id <> ?').get(gid, newName, s.id)) {
@@ -1249,18 +1274,26 @@ route('POST', '/api/servers/batch', async (req, res) => {
     return json(res, 200, { ok: true, action, moved, failed });
   }
 
-  if (action === 'enable' || action === 'disable') {
-    const on = action === 'enable' ? 1 : 0;
-    for (const s of servers) db.prepare('UPDATE servers SET enabled = ?, updated_at = ? WHERE id = ?').run(on, now(), s.id);
-    audit(req, 'batch_' + action, { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: (on ? '启用' : '停用') + ' ' + servers.length + ' 台' });
-    return json(res, 200, { ok: true, action, count: servers.length });
+  if (['enable','disable','delete'].includes(action)) {
+    if (action==='delete' && !requireAdmin(req,res)) return;
+    const results=servers.map(s=>{
+      try {
+        if (action!=='enable' && sync.publishing(s.id)) throw Error('正在写入配置，请稍后再试');
+        if (action==='delete') db.prepare('DELETE FROM servers WHERE id=?').run(s.id);
+        else db.prepare('UPDATE servers SET enabled=?,updated_at=? WHERE id=?').run(Number(action==='enable'),now(),s.id);
+        return {id:s.id,server:s.name,ok:true};
+      } catch(e) { return {id:s.id,server:s.name,ok:false,error:e.message}; }
+    });
+    const count=results.filter(x=>x.ok).length;
+    audit(req,'batch_'+action,{targetType:'server',targetName:servers.map(s=>s.name).join(','),detail:'完成 '+count+'/'+results.length});
+    return json(res,200,{ok:count===results.length,action,total:results.length,count,results});
   }
 
   if (action === 'sync') {
     const opts = { dryRun: !!b.dryRun, reload: b.reload !== false, skipUnchanged: b.skipUnchanged !== false };
     const results = [];
     for (const s of servers) {
-      try { results.push({ id: s.id, server: s.name, ...(await sync.syncServer(s.id, opts)) }); }
+      try { results.push({ id: s.id, server: s.name, ...(await sync.syncServer(s.id, {...opts,expectedGroup:s.group_id})) }); }
       catch (e) { results.push({ id: s.id, server: s.name, ok: false, error: String(e.message) }); }
     }
     audit(req, 'batch_sync', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量同步 ' + servers.length + ' 台' });
@@ -1269,7 +1302,12 @@ route('POST', '/api/servers/batch', async (req, res) => {
 
   if (action === 'reload') {
     const results = [];
-    for (const s of servers) {
+    for (const selected of servers) {
+      const s=db.prepare('SELECT * FROM servers WHERE id=?').get(selected.id);
+      if (!s || !s.enabled || !s.sync_enabled || s.group_id!==selected.group_id) {
+        results.push({id:selected.id,server:selected.name,ok:true,skipped:true,message:'已停用、已移组或不参与操作'});
+        continue;
+      }
       try {
         const mode = sync.modeOf(s);
         if (mode === 'probe') {
@@ -1278,7 +1316,7 @@ route('POST', '/api/servers/batch', async (req, res) => {
           const done = await probe.waitTask(task.id, Number(process.env.PROBE_RELOAD_TIMEOUT_MS || 60000));
           results.push({
             id: s.id, server: s.name,
-            ok: !!(done && done.status === 'ok'),
+            ok: ['ok','skipped'].includes(done?.status), skipped: done?.status==='skipped',
             message: done ? (done.result?.message || done.error || '') : '探针未响应',
           });
         } else {
@@ -1294,14 +1332,19 @@ route('POST', '/api/servers/batch', async (req, res) => {
 
   if (action === 'upgrade-agent') {
     const results = [];
-    for (const s of servers) {
+    for (const selected of servers) {
+      const s=db.prepare('SELECT * FROM servers WHERE id=?').get(selected.id);
+      if (!s || !s.enabled || s.group_id!==selected.group_id) {
+        results.push({id:selected.id,server:selected.name,ok:true,skipped:true,message:'已停用、已移组或不参与操作'});
+        continue;
+      }
       if (sync.modeOf(s) !== 'probe') { results.push({ id: s.id, server: s.name, ok: false, message: '仅探针模式支持' }); continue; }
       try {
         const task = probe.createTask(s.id, 'upgrade', {});
         const done = await probe.waitTask(task.id, Number(process.env.PROBE_UPGRADE_TIMEOUT_MS || 120000));
         results.push({
           id: s.id, server: s.name,
-          ok: !!(done && done.status === 'ok'),
+          ok: ['ok','skipped'].includes(done?.status), skipped: done?.status==='skipped',
           message: done ? (done.result?.message || done.error || '') : '探针未响应',
           upgraded: !!(done && done.result?.upgraded),
         });
@@ -1328,13 +1371,6 @@ route('POST', '/api/servers/batch', async (req, res) => {
     }
     audit(req, 'batch_rename', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量重命名（前缀 ' + prefix + '）' });
     return json(res, 200, { ok: true, action, results });
-  }
-
-  if (action === 'delete') {
-    if (!requireAdmin(req, res)) return;
-    for (const s of servers) db.prepare('DELETE FROM servers WHERE id = ?').run(s.id);
-    audit(req, 'batch_delete', { targetType: 'server', targetName: servers.map(s => s.name).join(','), detail: '批量删除 ' + servers.length + ' 台' });
-    return json(res, 200, { ok: true, action, count: servers.length });
   }
 
   return json(res, 400, { error: '未知批量操作: ' + action });

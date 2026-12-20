@@ -285,6 +285,7 @@ function listInstallTokens(serverId) {
 function createTask(serverId, kind, payload = {}) {
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
   if (!s) throw new Error('server not found');
+  if (!s.enabled && ['apply_config','ensure_haproxy'].includes(kind)) throw Error('服务器已停用');
   if (!s.sync_enabled && ['apply_config','ensure_haproxy'].includes(kind)) throw Error('该服务器已关闭配置同步');
   cleanupStaleTasks();
   if (!['read_config','probe_status'].includes(kind) &&
@@ -341,13 +342,11 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remot
   // 会堆积大量僵尸 pending/running 任务，这里改成全局清理。
   cleanupStaleTasks();
 
-  const tasks = heartbeatOnly ? [] : db.prepare("SELECT * FROM probe_tasks WHERE server_id = ? AND status = 'pending' AND (deadline_at IS NULL OR deadline_at>?) ORDER BY created_at LIMIT 1")
-    .all(serverId,now());
-
-  // 标记为已领取
-  for (const t of tasks) {
-    db.prepare("UPDATE probe_tasks SET status = 'running', updated_at = ? WHERE id = ?").run(now(), t.id);
-  }
+  // Claim and return in one statement so a cancelled task cannot be revived.
+  const tasks = heartbeatOnly ? [] : db.prepare(`UPDATE probe_tasks SET status='running',updated_at=?
+    WHERE id=(SELECT id FROM probe_tasks WHERE server_id=? AND status='pending'
+      AND (deadline_at IS NULL OR deadline_at>?) ORDER BY created_at LIMIT 1)
+    RETURNING id,kind,payload,deadline_at,created_at`).all(now(),serverId,now());
 
   db.prepare('UPDATE servers SET last_seen = ?, agent_status = ?, updated_at = ? WHERE id = ?')
     .run(now(), 'online', now(), serverId);
@@ -465,12 +464,17 @@ function saveStats(serverId, stats, sample=null) {
     const prior = parseJson(srv.stats_json,null);
     // 最新样本照实展示，独立保存最后一次有效的 IP 计数和时间，兼容升级前的样本。
     const baseline=parseJson(srv.ip_baseline,null) || {destinations:prior?.destinations,ts:srv.stats_at};
+    // show info and show stat come from the same connection. Never mix two
+    // workers when a graceful reload falls between the two socket requests.
+    const pid=String(stats.haproxy_pid || stats.destinations?.pid || '');
+    const oldPid=String(prior?.haproxy_pid || prior?.destinations?.pid || baseline.destinations?.pid || '');
+    const restarted=!!(oldPid && pid && oldPid!==pid);
+    if (pid && stats.destinations?.pid && pid!==String(stats.destinations.pid))
+      stats.destinations={status:'incomplete'};
+    stats.haproxy_pid=pid || oldPid;
     if (traffic.valid(stats.destinations)) {
+      stats.destinations.pid=pid;
       stats.destinations.baseline_ready=!!traffic.valid(baseline.destinations);
-      db.prepare('UPDATE servers SET ip_baseline=? WHERE id=?')
-        .run(JSON.stringify({destinations:stats.destinations,ts}),serverId);
-    } else if (!srv.ip_baseline && traffic.valid(baseline.destinations)) {
-      db.prepare('UPDATE servers SET ip_baseline=? WHERE id=?').run(JSON.stringify(baseline),serverId);
     }
     db.prepare('UPDATE servers SET stats_json = ?, stats_at = ? WHERE id = ?').run(JSON.stringify(stats), ts, serverId);
     const inb = num(stats.in_bytes);
@@ -495,8 +499,10 @@ function saveStats(serverId, stats, sample=null) {
     const changed = previous && stats.entrance_status &&
       (stats.frontend_name!==previous.frontend_name || stats.entrance_status==='unknown' ||
        (scoped && JSON.stringify(previous.backend_names)!==JSON.stringify(stats.backend_names)));
-    if (prev && stats.destinations?.pid && previous?.destinations?.pid &&
-        stats.destinations.pid!==previous.destinations.pid) {
+    const nextBaseline=traffic.pendingIP(db,srv,baseline,prev,row,stats,changed,restarted);
+    if (nextBaseline.destinations)
+      db.prepare('UPDATE servers SET ip_baseline=? WHERE id=?').run(JSON.stringify(nextBaseline),serverId);
+    if (prev && restarted) {
       row.reset=true;
       prev={...prev,in_bytes:0,out_bytes:0,be_in_bytes:0,be_out_bytes:0,sessions:0};
     }
@@ -506,9 +512,15 @@ function saveStats(serverId, stats, sample=null) {
       daily.record(db,row,changed?null:prev);
     }
     const ipDelta=traffic.record(db,{...srv,stats_at:baseline.ts},stats.destinations,ts,baseline.destinations);
-    traffic.recordBackends(db,serverId,stats,previous,ts,srv.group_id,srv.stats_at);
+    traffic.recordBackends(db,serverId,stats,previous,ts,srv.group_id,srv.stats_at,restarted);
     if(sample) {
       const check=compareTraffic(previous,stats,parseJson(cursor?.audit,null),ts,srv.stats_at,ipDelta);
+      const gap=db.prepare('SELECT 1 FROM split443 WHERE server_id=? AND day=? AND ip_gap=1 LIMIT 1')
+        .get(serverId,daily.dayOf(ts));
+      if(gap) {
+        check.ip_gap=true;
+        if(check.status==='ok') check.status='gap';
+      }
       db.prepare(`INSERT INTO traffic_cursor(server_id,seq,reason,sampled_at,received_at,audit) VALUES(?,?,?,?,?,?)
         ON CONFLICT(server_id) DO UPDATE SET seq=excluded.seq,reason=excluded.reason,sampled_at=excluded.sampled_at,
         received_at=excluded.received_at,audit=excluded.audit`)
@@ -723,6 +735,7 @@ function consumeGroupToken(token, meta = {}) {
     if (server && hostIp && server.host && server.host !== hostIp) server = null;
   }
   if (server && server.group_id !== groupId) {
+    if (require('./sync').publishing(server.id)) throw Error('正在写入配置，请稍后再移动');
     // 该机器已存在于其它分组：迁移到本次令牌所属分组，并保证组内名称唯一
     const g = db.prepare('SELECT name FROM groups WHERE id = ?').get(groupId);
     const gname = g ? g.name : groupId;

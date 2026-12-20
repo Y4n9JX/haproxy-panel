@@ -99,7 +99,37 @@ function record(db, server, data, ts, prev) {
   return hasBaseline && !reset ? totals : null;
 }
 
-function recordBackends(db,id,stats,previous,ts,groupId,priorTs) {
+// Pending exact frontend deltas are discarded when the IP table recovers in
+// the same worker. Only commit them as unclassified when that worker is gone.
+function pendingIP(db,srv,baseline,prev,row,stats,changed,restarted) {
+  const pending=baseline.pending || [];
+  if (restarted && pending.length) {
+    const save=db.prepare(`INSERT INTO split443
+      (server_id,group_id,day,v4,v6,partial,ip_gap,unknown_up,unknown_down,estimated)
+      VALUES(?,?,?,0,0,1,1,?,?,?) ON CONFLICT(server_id,group_id,day) DO UPDATE SET
+      partial=1,ip_gap=1,unknown_up=unknown_up+excluded.unknown_up,
+      unknown_down=unknown_down+excluded.unknown_down,estimated=max(estimated,excluded.estimated)`);
+    for(const p of pending) save.run(srv.id,p.group,p.day,p.up,p.down,p.estimated);
+    pending.length=0;
+  }
+  if(valid(stats.destinations)) return {destinations:stats.destinations,ts:row.ts};
+  if(!valid(baseline.destinations)) return baseline;
+  const exact=prev && !changed && stats.entrance_status==='exact';
+  const diff=k=>!exact?0:restarted?row[k]:Math.max(0,row[k]-prev[k]);
+  for(const part of portions(prev?.ts,row.ts,restarted)) {
+    let p=pending.find(x=>x.group===srv.group_id && x.day===part.day);
+    if(!p) {
+      p={group:srv.group_id,day:part.day,up:0,down:0,estimated:0};
+      pending.push(p);
+    }
+    p.up+=part.take(diff('in_bytes'));
+    p.down+=part.take(diff('out_bytes'));
+    if(part.estimated) p.estimated=1;
+  }
+  return {...baseline,pending};
+}
+
+function recordBackends(db,id,stats,previous,ts,groupId,priorTs,restarted) {
   if (!stats.backend_status || !previous?.backend_status) return;
   const select = st => {
     const names=new Set(st.backend_names || []);
@@ -110,8 +140,6 @@ function recordBackends(db,id,stats,previous,ts,groupId,priorTs) {
   const insert=db.prepare(`INSERT INTO backend443(server_id,group_id,day,name,bytes,upload,download,estimated) VALUES(?,?,?,?,?,?,?,?)
     ON CONFLICT(server_id,group_id,day,name) DO UPDATE SET bytes=bytes+excluded.bytes,
     upload=coalesce(upload,0)+excluded.upload,download=coalesce(download,0)+excluded.download,estimated=max(estimated,excluded.estimated)`);
-  const restarted=stats.destinations?.pid && previous.destinations?.pid &&
-    stats.destinations.pid!==previous.destinations.pid;
   for(const [name,b] of select(stats)) {
     const old=before.get(name);
     if (!old) continue;
@@ -124,7 +152,7 @@ function recordBackends(db,id,stats,previous,ts,groupId,priorTs) {
   }
 }
 
-const entranceSums=`sum(v4) v4,sum(v6) v6,sum(v4_down) v4_down,sum(v6_down) v6_down,
+const entranceSums=`sum(unknown_up) unknown_up,sum(unknown_down) unknown_down,max(ip_gap) ip_gap,sum(v4) v4,sum(v6) v6,sum(v4_down) v4_down,sum(v6_down) v6_down,
   max(estimated) estimated,max(down_partial) down_partial,max(partial) partial`;
 const backendSums=`max(estimated) estimated,sum(bytes) bytes,sum(upload) upload,sum(download) download,
   sum(bytes-coalesce(upload,0)-coalesce(download,0)) unsplit`;
@@ -134,10 +162,11 @@ function report(db,days=1,id='',iso=new Date().toISOString(),group='') {
   const where=`WHERE day BETWEEN ? AND ? AND (?='' OR server_id=?) AND (?='' OR group_id=?)`;
   const args=[start,end,id,id,group,group];
   const daily=db.prepare(`SELECT day,${entranceSums},count(distinct server_id) nodes
-    FROM split443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
-  const backends=db.prepare(`SELECT group_id,(SELECT name FROM groups WHERE id=backend443.group_id) group_name,name,${backendSums},count(distinct server_id) nodes
-    FROM backend443 ${where} GROUP BY group_id,name ORDER BY bytes DESC,group_id,name`).all(...args);
-  const totals=db.prepare(`SELECT day,${backendSums} FROM backend443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
+    FROM history_split443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
+  const backends=db.prepare(`SELECT group_id,coalesce((SELECT name FROM groups WHERE id=history_backend443.group_id),
+    (SELECT name||'（已删除）' FROM retired_groups WHERE id=history_backend443.group_id)) group_name,name,${backendSums},count(distinct server_id) nodes
+    FROM history_backend443 ${where} GROUP BY group_id,name ORDER BY bytes DESC,group_id,name`).all(...args);
+  const totals=db.prepare(`SELECT day,${backendSums} FROM history_backend443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
   const checks=db.prepare(`SELECT s.id,s.name,s.group_id,c.sampled_at,c.received_at,c.audit
     FROM traffic_cursor c JOIN servers s ON s.id=c.server_id
     WHERE (?='' OR s.id=?) AND (?='' OR s.group_id=?) ORDER BY s.name`)
@@ -147,10 +176,10 @@ function report(db,days=1,id='',iso=new Date().toISOString(),group='') {
 
 function summary(db, days, serverId='') {
   const start = dayOf(new Date(Date.now()-(days-1)*86400000).toISOString());
-  return db.prepare(`SELECT d.server_id,s.name server_name,ip,family,sum(in_bytes) in_bytes,
+  return db.prepare(`SELECT d.server_id,coalesce(s.name,r.name||'（已删除）') server_name,ip,family,sum(in_bytes) in_bytes,
     sum(out_bytes) out_bytes,max(d.updated_at) updated_at
-    FROM ip_traffic_daily d JOIN servers s ON s.id=d.server_id
+    FROM history_ip_traffic_daily d LEFT JOIN servers s ON s.id=d.server_id LEFT JOIN retired_servers r ON r.id=d.server_id
     WHERE day>=? AND (?='' OR d.server_id=?) GROUP BY d.server_id,ip
     ORDER BY sum(in_bytes+out_bytes) DESC,s.name,ip`).all(start,serverId,serverId);
 }
-module.exports = { entranceSums, backendSums, continuous, instrument, record, summary, report, recordBackends, valid };
+module.exports = { pendingIP, entranceSums, backendSums, continuous, instrument, record, summary, report, recordBackends, valid };
