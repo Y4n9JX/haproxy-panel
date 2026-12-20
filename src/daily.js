@@ -53,4 +53,20 @@ function migrate(db) {
     db.exec('COMMIT');
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
-module.exports={record,migrate,dayOf,delta,missing};
+// Keep prior daily rows for history. On the cutover day start a fresh baseline
+// for the narrower backend set. Older rows are explicitly marked as legacy.
+function record443(db,row,prev,stats) {
+  if (stats.entrance_status==='unknown') return;
+  const day=dayOf(row.ts);
+  const old=db.prepare('SELECT scope443 FROM daily_stats WHERE server_id=? AND day=?').get(row.server_id,day);
+  if (old && !old.scope443) {
+    db.prepare('INSERT OR IGNORE INTO daily_pre443 SELECT * FROM daily_stats WHERE server_id=? AND day=?').run(row.server_id,day);
+    db.prepare('DELETE FROM daily_stats WHERE server_id=? AND day=?').run(row.server_id,day);
+    prev=null;
+  }
+  record(db,row,prev);
+  const scope=stats.entrance_status==='exact' && stats.backend_status==='exact' ? 2 : 1;
+  db.prepare('UPDATE daily_stats SET scope443=? WHERE server_id=? AND day=?')
+    .run(old?.scope443===1?1:scope,row.server_id,day);
+}
+module.exports={record443,record,migrate,dayOf,delta,missing};

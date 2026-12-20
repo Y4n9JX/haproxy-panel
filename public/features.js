@@ -104,7 +104,8 @@ function ipBreakdown(rows, title, server, sample) {
 }
 
 function viewTraffic() {
-  const rows = state.dailyStats || [];
+  const history = state.dailyStats || [];
+  const rows = history.filter(r=>r.scope443 && r.coverage && (r.samples!==1 || r.coverage===2));
   const sum = rows.reduce((a, r) => {
     a.in += Number(r.in_bytes || 0); a.out += Number(r.out_bytes || 0);
     a.beIn += Number(r.be_in_bytes || 0); a.beOut += Number(r.be_out_bytes || 0);
@@ -113,13 +114,6 @@ function viewTraffic() {
   }, { in: 0, out: 0, beIn: 0, beOut: 0, sessions: 0 });
   const max = rows.reduce((m, r) => Math.max(m, Number(r.in_bytes || 0) + Number(r.out_bytes || 0)), 0);
   return `
-  <div class="panel"><h3>VPS 网卡流量与套餐</h3>
-    <p class="hint">香港时间 · ↓ 入站 / ↑ 出站 · 全机 IPv4 / IPv6 收发占比 · 部分采样时可在套餐中校准本月已用量。</p>
-    <div class="tbl-wrap"><table><thead><tr><th>服务器</th><th>今日双向</th><th>本月已用与剩余</th><th>最后采样</th></tr></thead><tbody>
-    ${state.servers.map(s=>`<tr><td>${esc(s.name)}</td><td class="net-cell">${todayUsage(s)}</td><td class="net-cell">${monthlyUsage(s)}</td><td>${s.usage?.ts?fmtTime(s.usage.ts):'—'}</td></tr>`).join('')}
-    </tbody></table></div>
-  </div>
-  <h3>HAProxy 转发流量</h3>
   <div class="row" style="margin-bottom:14px">
     <select id="t-days" onchange="loadDailyStats(this.value)">
       <option value="7" ${state.trafficDays===7?'selected':''}>最近 7 天</option>
@@ -127,26 +121,24 @@ function viewTraffic() {
       <option value="90" ${state.trafficDays===90?'selected':''}>最近 90 天</option>
       <option value="365" ${state.trafficDays===365?'selected':''}>最近 1 年</option>
     </select>
-    <span class="hint">HAProxy · 香港时间 · 仅合计可核算流量。部分采样表示基准或时段有缺失。</span>
+    <span class="hint">香港时间 · 两段分别统计，不能相加。旧版记录包含其他后端，仅供查阅。</span>
   </div>
   <div class="cards">
-    <div class="card"><div class="lbl">入口总入站</div><div class="num">${fmtBytes(sum.in)}</div></div>
-    <div class="card"><div class="lbl">入口总出站</div><div class="num">${fmtBytes(sum.out)}</div></div>
-    <div class="card"><div class="lbl">转发后端入站</div><div class="num">${fmtBytes(sum.beIn)}</div></div>
-    <div class="card"><div class="lbl">转发后端出站</div><div class="num">${fmtBytes(sum.beOut)}</div></div>
-    <div class="card"><div class="lbl">累计会话</div><div class="num">${fmtCount(sum.sessions)}</div></div>
-    <div class="card"><div class="lbl">异常后端数</div><div class="num">${rows.reduce((a, r) => a + Number(r.srv_down || 0), 0)}</div></div>
+    <div class="card"><div class="lbl">443 入口双向</div><div class="num">${rows.length?fmtBytes(sum.in+sum.out):'—'}</div>
+      <div class="hint">用户上传 ${rows.length?fmtBytes(sum.in):'—'}　用户下载 ${rows.length?fmtBytes(sum.out):'—'}</div></div>
+    <div class="card"><div class="lbl">SNI 后端双向</div><div class="num">${rows.length?fmtBytes(sum.beIn+sum.beOut):'—'}</div>
+      <div class="hint">发往后端 ${rows.length?fmtBytes(sum.beIn):'—'}　后端返回 ${rows.length?fmtBytes(sum.beOut):'—'}</div></div>
   </div>
-  ${ipBreakdown(state.ipTraffic || [],'入口 IP 流量 · 最近 '+state.trafficDays+' 天')}
+  ${state.ipTraffic?.length?ipBreakdown(state.ipTraffic,'443 入口 IP 流量 · 最近 '+state.trafficDays+' 天'):''}
   <div class="panel"><h3>每日流量趋势</h3>
-  ${rows.length ? `<table>
-    <thead><tr><th>日期</th><th>总流量</th><th>入站</th><th>出站</th><th>后端入站</th><th>后端出站</th><th>会话</th><th>服务器</th><th>异常后端</th><th>趋势</th></tr></thead>
-    <tbody>${rows.map(r => {
+  ${history.length ? `<table>
+    <thead><tr><th>日期</th><th>443 双向</th><th>用户上传</th><th>用户下载</th><th>发往后端</th><th>后端返回</th><th>会话</th><th>服务器</th><th>异常后端</th><th>趋势</th></tr></thead>
+    <tbody>${history.map(r => {
       const tot = Number(r.in_bytes || 0) + Number(r.out_bytes || 0);
-      const pct = max > 0 ? Math.round(tot / max * 100) : 0;
+      const pct = max > 0 ? Math.min(100,Math.round(tot / max * 100)) : 0;
       return `<tr>
-        <td style="white-space:nowrap">${esc(r.day)}${coverageTag(r)}</td>
-        ${r.coverage===0 ? '<td colspan="9">缺少原始采样，无法核算</td></tr>' : `
+        <td style="white-space:nowrap">${esc(r.day)}${coverageTag(r)}${r.scope443===0?' · 旧口径':r.scope443===1?' · 部分路由':''}</td>
+        ${r.scope443 && r.samples===1 && r.coverage===1 ? '<td colspan="9">等待第二次采样</td></tr>' : r.coverage===0 ? '<td colspan="9">缺少原始采样，无法核算</td></tr>' : `
         <td><b>${fmtBytes(tot)}</b></td>
         <td>↓ ${fmtBytes(r.in_bytes)}</td>
         <td>↑ ${fmtBytes(r.out_bytes)}</td>

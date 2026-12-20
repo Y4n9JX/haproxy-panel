@@ -213,10 +213,6 @@ route('POST', '/api/probe/poll', async (req, res) => {
   if (!server) return json(res, 401, { error: '探针凭据无效' });
   // 心跳携带的 host_ip 用于 IP 自动纠正（换 IP / 云厂商漂移）
   const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version, clientIp(req), b.heartbeat === true, b.host_ipv6);
-  if (b.network && b.heartbeat===true) {
-    try { require('./network').record(db,server.id,b.network); }
-    catch(e) { console.error('[network]',e.message); }
-  }
   // 探针顺带上报流量统计（60 秒心跳一次）
   if (b.stats && typeof b.stats === 'object') {
     try { probe.saveStats(server.id, b.stats); } catch (e) { console.error('[stats]',e.message); }
@@ -526,9 +522,10 @@ route('GET', '/api/events/poll', (req, res, p, url) => {
 });
 route('GET', '/api/servers', (req, res) => {
   const rows = db.prepare('SELECT * FROM servers ORDER BY group_id, name').all();
-  const usage = require('./network').overview(db);
+  const today = require('./daily').dayOf(now());
+  const totals = new Map(db.prepare('SELECT * FROM daily_stats WHERE day=? AND scope443>0').all(today).map(x=>[x.server_id,x]));
   // 附加后端健康去抖状态（瞬时异常 vs 确认异常）
-  json(res, 200, rows.map(r => ({ ...rowToServer(r), usage: usage.get(r.id) || null, health: scheduler.getHealth(r.id) })));
+  json(res, 200, rows.map(r => ({ ...rowToServer(r), today443: totals.get(r.id) || null, health: scheduler.getHealth(r.id) })));
 });
 
 /**
@@ -650,16 +647,6 @@ route('GET', '/api/servers/:id', (req, res, p) => {
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });
   json(res, 200, rowToServer(s));
-});
-
-route('PUT', '/api/servers/:id/network-plan', async (req,res,p) => {
-  const server = db.prepare('SELECT name FROM servers WHERE id=?').get(p.id);
-  if (!server) return json(res,404,{error:'服务器不存在'});
-  const b = await readBody(req);
-  try { require('./network').setPlan(db,p.id,b); }
-  catch(e) { return json(res,400,{error:e.message}); }
-  audit(req,'network_plan',{targetType:'server',targetId:p.id,targetName:server.name,detail:'更新流量套餐'});
-  json(res,200,{ok:true});
 });
 
 route('PUT', '/api/servers/:id', async (req, res, p) => {
@@ -1350,9 +1337,9 @@ route('GET', '/api/daily-stats', (req, res, p, url) => {
   const start = require('./daily').dayOf(new Date(Date.now()-(days-1)*86400000).toISOString());
   const rows=db.prepare(`SELECT day,sum(in_bytes) in_bytes,sum(out_bytes) out_bytes,
     sum(be_in_bytes) be_in_bytes,sum(be_out_bytes) be_out_bytes,sum(sessions) sessions,
-    count(*) servers,sum(srv_down) srv_down,
-    CASE WHEN max(coverage)=0 THEN 0 WHEN min(coverage)<2 THEN 1 ELSE 2 END coverage
-    FROM daily_stats WHERE day>=? AND (?='' OR group_id=?) GROUP BY day ORDER BY day DESC`).all(start,gid,gid);
+    count(*) servers,max(samples) samples,sum(srv_down) srv_down,
+    min(scope443) scope443, CASE WHEN max(coverage)=0 THEN 0 WHEN min(coverage)<2 THEN 1 ELSE 2 END coverage
+    FROM daily_stats WHERE day>=? AND (?='' OR group_id=?) GROUP BY day, (scope443>0) ORDER BY day DESC,scope443 DESC`).all(start,gid,gid);
   json(res,200,rows);
 });
 

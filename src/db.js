@@ -250,17 +250,6 @@ function ensureColumn(table, col, decl) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`);
   }
 }
-db.exec(`CREATE TABLE IF NOT EXISTS network_daily (
-  server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-  day TEXT NOT NULL, rx INTEGER NOT NULL, tx INTEGER NOT NULL, v4 INTEGER NOT NULL, v6 INTEGER NOT NULL,
-  partial INTEGER NOT NULL, PRIMARY KEY(server_id,day)
-);
-CREATE INDEX IF NOT EXISTS idx_network_day ON network_daily(day);
-CREATE TABLE IF NOT EXISTS network_state (
-  server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
-  sample TEXT, ts TEXT, quota INTEGER, direction TEXT DEFAULT 'both',
-  anchor_day TEXT, anchor_used INTEGER, anchor_total INTEGER
-);`);
 ensureColumn('groups','ip_traffic','INTEGER NOT NULL DEFAULT 0');
 db.exec(`CREATE TABLE IF NOT EXISTS ip_traffic_daily (
   server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
@@ -271,6 +260,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS ip_traffic_daily (
 CREATE INDEX IF NOT EXISTS idx_ip_day ON ip_traffic_daily(day);`);
 ensureColumn('daily_stats','coverage','INTEGER NOT NULL DEFAULT -1');
 require('./daily').migrate(db);
+ensureColumn('daily_stats','scope443','INTEGER NOT NULL DEFAULT 0');
+db.exec('CREATE TABLE IF NOT EXISTS daily_pre443 AS SELECT * FROM daily_stats WHERE 0');
 ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");
 ensureColumn('servers', 'last_seen', 'TEXT');
 ensureColumn('servers', 'agent_status', 'TEXT');

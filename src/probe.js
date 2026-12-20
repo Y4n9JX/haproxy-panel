@@ -436,9 +436,15 @@ function saveStats(serverId, stats) {
     try { scheduler.updateHealth(serverId, up, down, total); } catch (e) { /* 忽略 */ }
     const row=db.prepare('SELECT * FROM server_stats WHERE id=?').get(inserted.lastInsertRowid);
     const previous = parseJson(srv.stats_json,null);
+    const scoped = !!stats.backend_status;
     const changed = previous && stats.entrance_status &&
-      (stats.frontend_name!==previous.frontend_name || stats.entrance_status==='unknown');
-    daily.record(db,row,changed ? null : prev);
+      (stats.frontend_name!==previous.frontend_name || stats.entrance_status==='unknown' ||
+       (scoped && JSON.stringify(previous.backend_names)!==JSON.stringify(stats.backend_names)));
+    if (scoped) {
+      daily.record443(db,row,changed?null:prev,stats);
+    } else if (!previous?.backend_status) {
+      daily.record(db,row,changed?null:prev);
+    }
     require('./ip-traffic').record(db,srv,stats.destinations,ts);
     db.prepare('DELETE FROM server_stats WHERE server_id = ? AND id NOT IN (SELECT id FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000)').run(serverId, serverId);
     db.exec('COMMIT');
