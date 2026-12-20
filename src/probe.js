@@ -415,7 +415,7 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remot
 }
 
 // Compare matching directions over the same interval and process generation.
-function compareTraffic(previous,stats,window,ts,priorTs) {
+function compareTraffic(previous,stats,window,ts,priorTs,ipDelta) {
   const reset={status:'waiting',samples:0,front:0,back:0,errors:0};
   const {valid}=require('./ip-traffic');
   if (!valid(stats.destinations) || stats.destinations.status!=='ok') return {...reset,status:'incomplete'};
@@ -424,15 +424,23 @@ function compareTraffic(previous,stats,window,ts,priorTs) {
       previous.destinations?.pid!==stats.destinations?.pid ||
       previous.frontend_name!==stats.frontend_name ||
       JSON.stringify(previous.backend_names)!==JSON.stringify(stats.backend_names)) return reset;
+  if (!ipDelta) return reset;
   const deltas=['in_bytes','out_bytes','backend_in_bytes','backend_out_bytes'].map(k=>stats[k]-previous[k]);
-  if(deltas.some(n=>!Number.isSafeInteger(n)||n<0)) return reset;
-  const [a,b,c,d]=deltas;
-  const points=[...(window?.points||[]),[a,b,c,d]].slice(-4);
-  const [fi,fo,bi,bo]=points.reduce((acc,p)=>acc.map((x,i)=>x+p[i]),[0,0,0,0]);
-  const front=fi+fo,back=bi+bo,errors=Math.abs(fi-bi)+Math.abs(fo-bo);
-  const pct=100*errors/Math.max(1,Math.max(fi,bi)+Math.max(fo,bo));
-  const status=points.length<4?'waiting':errors>=1048576 && pct>5?'warn':'ok';
-  return {status,points,front,back,errors,pct,samples:points.length};
+  const point=[...deltas,...ipDelta];
+  if(point.some(n=>!Number.isSafeInteger(n)||n<0)) return reset;
+  const points=[...(window?.points||[]).filter(p=>p.length===6),point].slice(-4);
+  const [fi,fo,bi,bo,ii,io]=points.reduce((acc,p)=>acc.map((x,i)=>x+p[i]),[0,0,0,0,0,0]);
+  const compare=(label,a,b,c,d)=>{
+    const errors=Math.abs(a-c)+Math.abs(b-d);
+    const pct=100*errors/Math.max(1,Math.max(a,c)+Math.max(b,d));
+    const direction=(x,y)=>Math.abs(x-y)>=1048576 && Math.abs(x-y)>Math.max(x,y)*0.05;
+    const directions=[direction(a,c)&&'上传',direction(b,d)&&'下载'].filter(Boolean);
+    return {label,errors,pct,directions,warn:directions.length>0 || (errors>=1048576 && pct>5)};
+  };
+  const pairs=[compare('IP / 入口',ii,io,fi,fo),compare('入口 / 后端',fi,fo,bi,bo),compare('IP / 后端',ii,io,bi,bo)];
+  const worst=pairs.slice().sort((a,b)=>Number(b.warn)-Number(a.warn)||b.errors-a.errors)[0];
+  const status=points.length<4?'waiting':worst.warn?'warn':'ok';
+  return {status,points,front:fi+fo,back:bi+bo,ip:ii+io,pairs,errors:worst.errors,pct:worst.pct,samples:points.length};
 }
 
 function saveStats(serverId, stats, sample=null) {
@@ -477,7 +485,10 @@ function saveStats(serverId, stats, sample=null) {
     const inserted = db.prepare('INSERT INTO server_stats (server_id, group_id, ts, in_bytes, out_bytes, be_in_bytes, be_out_bytes, sessions, current_sess, srv_up, srv_down, srv_total) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(serverId, srv.group_id, ts, inb, outb, beIn, beOut, sessions, cur, up, down, total);
     // 后端健康去抖：连续 N 个周期异常才判定异常，避免瞬时抖动误报
-    try { if(Date.now()-Date.parse(ts)<60000) scheduler.updateHealth(serverId, up, down, total); } catch (e) { /* 忽略 */ }
+    if (scheduler.freshStats(ts)) {
+      if (!scheduler.freshStats(srv.stats_at,Date.parse(ts))) db.prepare('DELETE FROM health_state WHERE server_id=?').run(serverId);
+      scheduler.updateHealth(serverId,up,down,total);
+    }
     const row=db.prepare('SELECT * FROM server_stats WHERE id=?').get(inserted.lastInsertRowid);
     const previous = prior;
     const scoped = !!stats.backend_status;
@@ -486,6 +497,7 @@ function saveStats(serverId, stats, sample=null) {
        (scoped && JSON.stringify(previous.backend_names)!==JSON.stringify(stats.backend_names)));
     if (prev && stats.destinations?.pid && previous?.destinations?.pid &&
         stats.destinations.pid!==previous.destinations.pid) {
+      row.reset=true;
       prev={...prev,in_bytes:0,out_bytes:0,be_in_bytes:0,be_out_bytes:0,sessions:0};
     }
     if (scoped) {
@@ -493,10 +505,10 @@ function saveStats(serverId, stats, sample=null) {
     } else if (!previous?.backend_status) {
       daily.record(db,row,changed?null:prev);
     }
-    traffic.record(db,{...srv,stats_at:baseline.ts},stats.destinations,ts,baseline.destinations);
-    traffic.recordBackends(db,serverId,stats,previous,ts,srv.group_id);
+    const ipDelta=traffic.record(db,{...srv,stats_at:baseline.ts},stats.destinations,ts,baseline.destinations);
+    traffic.recordBackends(db,serverId,stats,previous,ts,srv.group_id,srv.stats_at);
     if(sample) {
-      const check=compareTraffic(previous,stats,parseJson(cursor?.audit,null),ts,srv.stats_at);
+      const check=compareTraffic(previous,stats,parseJson(cursor?.audit,null),ts,srv.stats_at,ipDelta);
       db.prepare(`INSERT INTO traffic_cursor(server_id,seq,reason,sampled_at,received_at,audit) VALUES(?,?,?,?,?,?)
         ON CONFLICT(server_id) DO UPDATE SET seq=excluded.seq,reason=excluded.reason,sampled_at=excluded.sampled_at,
         received_at=excluded.received_at,audit=excluded.audit`)

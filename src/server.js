@@ -543,7 +543,7 @@ route('GET', '/api/servers', (req, res) => {
   const totals = new Map(db.prepare(`SELECT server_id,${entranceSums} FROM split443 WHERE day=? GROUP BY server_id`).all(today).map(x=>[x.server_id,x]));
   const backends = new Map(db.prepare(`SELECT server_id,${backendSums},count(*) routes FROM backend443 WHERE day=? GROUP BY server_id`).all(today).map(x=>[x.server_id,x]));
   // 附加后端健康去抖状态（瞬时异常 vs 确认异常）
-  json(res, 200, rows.map(r => ({ ...rowToServer(r), today443: totals.get(r.id) || null, backend443: backends.get(r.id) || null, health: scheduler.getHealth(r.id) })));
+  json(res, 200, rows.map(r => ({ ...rowToServer(r), today443: totals.get(r.id) || null, backend443: backends.get(r.id) || null, health: scheduler.getHealth(r.id,r) })));
 });
 
 /**
@@ -743,24 +743,25 @@ route('GET', '/api/stats/traffic', (req, res, p, url) => {
   const items = rows.map(r => {
     const online = r.management_mode === 'ssh' || probe.isProbeOnline(r);
     const st = parseJson(r.stats_json, null);
+    const fresh=online && scheduler.freshStats(r.stats_at);
     return {
-      online, server_id: r.id, server_name: r.name, group_id: r.group_id, stats_at: r.stats_at,
+      fresh, online, server_id: r.id, server_name: r.name, group_id: r.group_id, stats_at: r.stats_at,
       in_bytes: st ? Number(st.in_bytes || 0) : 0,
       out_bytes: st ? Number(st.out_bytes || 0) : 0,
       backend_in_bytes: st ? Number(st.backend_in_bytes || 0) : 0,
       backend_out_bytes: st ? Number(st.backend_out_bytes || 0) : 0,
       sessions: st ? Number(st.sessions || 0) : 0,
-      current_sessions: st ? Number(st.current_sessions || 0) : 0,
-      srv_up: st ? Number(st.srv_up || 0) : 0,
-      srv_down: st ? Number(st.srv_down || 0) : 0,
-      srv_total: st ? Number(st.srv_total || 0) : 0,
+      current_sessions: fresh && st ? Number(st.current_sessions || 0) : 0,
+      srv_up: fresh && st ? Number(st.srv_up || 0) : 0,
+      srv_down: fresh && st ? Number(st.srv_down || 0) : 0,
+      srv_total: fresh && st ? Number(st.srv_total || 0) : 0,
     };
   });
   const sum = items.reduce((a, x) => {
     a.in_bytes += x.in_bytes; a.out_bytes += x.out_bytes;
     a.backend_in_bytes += x.backend_in_bytes; a.backend_out_bytes += x.backend_out_bytes;
     a.sessions += x.sessions; a.current_sessions += x.current_sessions;
-    if (x.online) { a.srv_up += x.srv_up; a.srv_down += x.srv_down; a.srv_total += x.srv_total; }
+    if (x.fresh) { a.srv_up += x.srv_up; a.srv_down += x.srv_down; a.srv_total += x.srv_total; }
     return a;
   }, { in_bytes: 0, out_bytes: 0, backend_in_bytes: 0, backend_out_bytes: 0, sessions: 0, current_sessions: 0, srv_up: 0, srv_down: 0, srv_total: 0 });
   json(res, 200, { group_id: gid || '', total: sum, items });
@@ -1134,7 +1135,7 @@ route('POST', '/api/servers/:id/versions/:vid/rollback', async (req, res, p) => 
   try {
     const before = await sync.probeReadConfig(s,Number(process.env.PROBE_READ_TIMEOUT_MS || 20000),true);
     versions.saveVersion(s.id,before.content,{source:'before-rollback',message:'回滚前的远端配置'});
-    // 探针模式下最安全的做法是走 apply_config 任务：写远端 + 校验 + reload
+    // 探针模式下最安全的做法是走 apply_config 任务：校验候选配置 + 替换 + reload
     const task = probe.createTask(s.id, 'apply_config', {
       content: v.content,
       config_path: s.config_path,
@@ -1397,7 +1398,9 @@ route('GET', '/api/stats', (req, res) => {
   const s = db.prepare('SELECT COUNT(*) c FROM servers').get().c;
   const e = db.prepare('SELECT COUNT(*) c FROM servers WHERE enabled = 1').get().c;
   const recent = db.prepare('SELECT * FROM sync_logs ORDER BY id DESC LIMIT 10').all();
-  json(res, 200, { groups: g, servers: s, enabled_servers: e, recent_logs: recent });
+  let disk=null;
+  try { disk=scheduler.diskUsage(); } catch (e) { console.error('[disk]',e.message); }
+  json(res, 200, { groups: g, servers: s, enabled_servers: e, recent_logs: recent, disk });
 });
 
 // ---------------- server ----------------

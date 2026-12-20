@@ -7,7 +7,7 @@
  */
 'use strict';
 
-const { db, now, parseJson, isProbeOnline, OFFLINE_AFTER_MS } = require('./db');
+const { db, DATA_DIR, now, parseJson, isProbeOnline, OFFLINE_AFTER_MS } = require('./db');
 const alert = require('./alert');
 const log = require('./log');
 
@@ -160,13 +160,19 @@ function updateHealth(serverId, srvUp, srvDown, srvTotal) {
 }
 
 /** 读取某服务器的去抖健康状态 */
-function getHealth(serverId) {
+function freshStats(ts,at=Date.now()) {
+  const age=at-Date.parse(ts);
+  return age>=-5000 && age<=60000;
+}
+function getHealth(serverId,server=db.prepare('SELECT stats_at,management_mode,last_seen,agent_status FROM servers WHERE id=?').get(serverId)) {
+  const fresh=freshStats(server?.stats_at) && (server?.management_mode==='ssh'||isProbeOnline(server));
+  if (!fresh) return {stale:true,down_streak:0,up_streak:0,debounced_down:0,debounced_up:0,threshold:DOWN_STREAK_THRESHOLD};
   const st = db.prepare('SELECT * FROM health_state WHERE server_id = ?').get(serverId);
   if (!st) {
-    return { down_streak: 0, up_streak: 0, debounced_down: 0, debounced_up: 0, threshold: DOWN_STREAK_THRESHOLD };
+    return { stale:false, down_streak: 0, up_streak: 0, debounced_down: 0, debounced_up: 0, threshold: DOWN_STREAK_THRESHOLD };
   }
   return {
-    down_streak: Number(st.down_streak || 0),
+    stale:false, down_streak: Number(st.down_streak || 0),
     up_streak: Number(st.up_streak || 0),
     debounced_down: Number(st.debounced_down || 0),
     debounced_up: Number(st.debounced_up || 0),
@@ -217,7 +223,15 @@ function checkBackendAlerts() {
   let raised = 0;
   for (const s of servers) {
     if (s.management_mode !== 'ssh' && !isProbeOnline(s)) continue;
-    const h = getHealth(s.id);
+    const h = getHealth(s.id,s);
+    if (h.stale) {
+      if (s.stats_at && parseJson(s.stats_json,null)?.srv_total>0 && alert.shouldRaise('stale:'+s.id,cfg.cooldown)) {
+        alert.raiseAlert({type:'sample_stale',serverId:s.id,serverName:s.name,groupId:s.group_id,
+          message:'后端采样已过期，最后采样时间 '+s.stats_at});
+        raised++;
+      }
+      continue;
+    }
     if (!h.debounced_down) continue;
     const st = parseJson(s.stats_json, null);
     const down = st ? Number(st.srv_down || 0) : 0;
@@ -247,8 +261,44 @@ function forceDue(groupId) {
   return true;
 }
 
+function diskUsage(){
+  const {blocks,bfree,bavail,bsize}=require('node:fs').statfsSync(DATA_DIR);
+  const used=blocks-bfree;
+  if (used+bavail<=0) return null;
+  return {percent:Math.ceil(100*used/(used+bavail)),available:bavail*bsize};
+}
+function checkDisk(){
+  const disk=diskUsage();
+  const cfg=alert.alertSettings();
+  if (disk && disk.percent>=90 && cfg.enabled && alert.shouldRaise('disk',cfg.cooldown)) {
+    alert.raiseAlert({type:'disk_usage',level:disk.percent>=95?'critical':'warning',
+      message:'面板数据分区已用 '+disk.percent+'%，剩余 '+(disk.available/1073741824).toFixed(1)+' GiB'});
+  }
+}
+
+// 按批清理过期记录，保留活跃任务、配置版本和全部流量统计。
+function pruneHistory(at=Date.now()){
+  const policy=[
+    ['probe_tasks','updated_at','TASK_RETENTION_DAYS',30,"AND status IN ('ok','error','skipped','timeout')"],
+    ['sync_logs','created_at','LOG_RETENTION_DAYS',90,''],
+    ['alert_events','created_at','LOG_RETENTION_DAYS',90,''],
+    ['audit_log','created_at','AUDIT_RETENTION_DAYS',180,'']
+  ];
+  const counts={};
+  for(const [table,column,key,fallback,filter] of policy) {
+    const days=Number(process.env[key]??fallback);
+    if (days===0) continue;
+    const keep=Number.isInteger(days)&&days>=1&&days<=36500?days:fallback;
+    counts[table]=db.prepare(`DELETE FROM ${table} WHERE rowid IN
+      (SELECT rowid FROM ${table} WHERE ${column}<? ${filter} LIMIT 1000)`)
+      .run(new Date(at-keep*86400000).toISOString()).changes;
+  }
+  return counts;
+}
+
 /** 定时器主入口 */
 function tick() {
+  try { checkDisk(); } catch(e){ console.error('[disk]',e.message); }
   try { checkOfflineAlerts(); } catch (e) { console.error('[scheduler] 离线告警异常:', e.message); }
   try { checkBackendAlerts(); } catch (e) { console.error('[scheduler] 后端告警异常:', e.message); }
   runAutoSync().catch(e => console.error('[scheduler] 自动同步异常:', e.message));
@@ -259,11 +309,16 @@ function start() {
   try {
     for (const g of db.prepare('SELECT * FROM groups WHERE auto_sync = 1').all()) ensureScheduled(g);
   } catch (e) { /* ignore */ }
+  function cleanup(){
+    try { pruneHistory(); } catch(e){ console.error('[retention]',e.message); }
+  }
+  cleanup();
+  setInterval(cleanup,3600000).unref();
   setInterval(tick, TICK_MS).unref();
   console.log('[scheduler] 已启动：分组自动同步 / 健康去抖 / 告警巡检');
 }
 
-module.exports = {
+module.exports = { freshStats, diskUsage, pruneHistory, checkDisk,
   nextRunAt, groupPhaseOffset, start, tick, runAutoSync, updateHealth, getHealth, forceDue, TICK_MS,
   checkOfflineAlerts, checkBackendAlerts, groupIntervalMinutes,
   DOWN_STREAK_THRESHOLD, UP_STREAK_THRESHOLD,

@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.16.0';
+const AGENT_VERSION = '1.17.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -1001,79 +1001,65 @@ async function handleTask(task) {
   if (kind === 'apply_config') {
     const content = typeof payload.content === 'string' ? payload.content : null;
     if (content === null) throw new Error('apply_config 缺少 content');
-    const cfgPath = payload.config_path || detectConfigPath();
+    const target = payload.config_path || detectConfigPath();
+    const cfgPath = fs.existsSync(target) ? fs.realpathSync(target) : target;
     const svc = payload.service_name || detectServiceName();
-    const dir = path.dirname(cfgPath);
-    const backupPath = cfgPath + '.bak.' + Date.now();
-    const tmpPath = path.join(dir, '.' + path.basename(cfgPath) + '.candidate.' + process.pid);
-
-    // 1. 备份原配置
+    const suffix = crypto.randomUUID();
+    const backupPath = cfgPath + '.bak.' + suffix;
+    const tmpPath = path.join(path.dirname(cfgPath), '.' + path.basename(cfgPath) + '.candidate.' + suffix);
     const orig = readConfig(cfgPath);
     if (!orig.ok && !/ENOENT/.test(orig.error)) throw Error('无法读取原配置，已停止同步。'+orig.error);
-    let backedUp = false;
-    if (orig.ok) {
+    const backedUp=orig.ok;
+    const meta=backedUp ? fs.statSync(cfgPath) : null;
+    if (!backedUp && fs.lstatSync(cfgPath,{throwIfNoEntry:false})) throw Error('配置路径不可用');
+    function prepare(file,body) {
+      const fd=fs.openSync(file,'wx',0o600);
       try {
-        fs.copyFileSync(cfgPath, backupPath);
-        backedUp = true;
-      } catch (e) {
-        throw new Error('备份失败: ' + e.message);
-      }
-    }
-
-    const rollback = () => {
-      try {
-        if (backedUp) {
-          fs.copyFileSync(backupPath, cfgPath);
-          return '已回滚到备份 ' + backupPath;
+        fs.writeFileSync(fd,body,'utf8');
+        if (meta) {
+          const own=fs.fstatSync(fd);
+          if (own.uid!==meta.uid || own.gid!==meta.gid) fs.fchownSync(fd,meta.uid,meta.gid);
+          fs.fchmodSync(fd,meta.mode & 0o777);
         }
-        if (fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
-        return '已移除新写入的配置（原先无配置文件）';
-      } catch (e) {
-        return '回滚失败: ' + e.message;
-      }
-    };
-
-    // 2. 写候选文件
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+    }
+    let chk, published=false, reloadMsg='未要求重载';
     try {
-      fs.writeFileSync(tmpPath, content, 'utf8');
-      if (backedUp) fs.copyFileSync(tmpPath, cfgPath);
-      else fs.renameSync(tmpPath, cfgPath);
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      prepare(tmpPath,content);
+      chk=checkSyntax(tmpPath);
+      if (!chk.ok) throw Object.assign(Error('候选配置校验失败，正式配置未变。'+chk.output.slice(0,500)),{syntaxOutput:chk.output});
+      checkDeadline(task);
+      if (backedUp) {
+        if (fs.readFileSync(cfgPath,'utf8')!==orig.content) throw Error('校验期间配置已变化，请重新预览');
+        prepare(backupPath,orig.content);
+      } else if (fs.existsSync(cfgPath)) throw Error('校验期间已出现配置文件');
+      checkDeadline(task);
+      fs.renameSync(tmpPath,cfgPath);
+      published=true;
+      if (payload.reload!==false) {
+        checkDeadline(task);
+        const rr=await reloadHaproxyGraceful(svc,payload.reload_cmd || '');
+        if (!rr.ok) throw Error('reload 失败。'+rr.message);
+        reloadMsg=rr.message;
+      }
     } catch (e) {
-      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-      throw new Error('写入配置失败: ' + e.message);
-    }
-
-    // 3. 语法校验，失败则回滚
-    const chk = checkSyntax(cfgPath);
-    if (!chk.ok) {
-      const rb = rollback();
-      const e = new Error('配置语法校验失败。' + rb + '。校验输出: ' + (chk.output || '').slice(0, 500));
-      e.rolledBack = !rb.startsWith('回滚失败');
-      e.rollbackMessage = rb;
-      e.syntaxOutput = chk.output;
+      if (published) {
+        try {
+          if (fs.readFileSync(cfgPath,'utf8')!==content) throw Error('文件已被其他操作修改');
+          if (backedUp) {
+            prepare(tmpPath,orig.content);
+            fs.renameSync(tmpPath,cfgPath);
+          } else fs.unlinkSync(cfgPath);
+          e.rolledBack=true;
+          e.rollbackMessage='已恢复原配置';
+        } catch (restore) { e.rollbackMessage='回滚失败。'+restore.message; }
+        e.message+='。'+e.rollbackMessage;
+      }
       throw e;
+    } finally {
+      try { fs.unlinkSync(tmpPath); } catch (e) { if(e.code!=='ENOENT') console.warn(e.message); }
     }
-
-    // 4. reload
-    let reloadMsg = '未要求重载';
-    if (payload.reload !== false) {
-      if (task.deadline_at && !(Date.parse(task.deadline_at)>Date.now())) {
-        const rb=rollback();
-        throw Object.assign(Error('任务已过期，取消重载。'+rb),{rolledBack:!rb.startsWith('回滚失败'),rollbackMessage:rb});
-      }
-      const rr = await reloadHaproxyGraceful(svc, payload.reload_cmd || '');
-      reloadMsg = rr.message;
-      if (!rr.ok) {
-        const rb = rollback();
-        const e = new Error('reload 失败。' + rb + '。' + reloadMsg);
-        e.rolledBack = !rb.startsWith('回滚失败');
-        e.rollbackMessage = rb;
-        e.syntaxOutput = chk.output;
-        throw e;
-      }
-    }
-
     return {
       content,
       config_path: cfgPath,
@@ -1120,7 +1106,7 @@ async function handleTask(task) {
     const r = await runCmd('apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy >/dev/null 2>&1 || yum install -y haproxy >/dev/null 2>&1 || dnf install -y haproxy >/dev/null 2>&1 || apk add --no-cache haproxy >/dev/null 2>&1', 600000);
     const ok = haproxyInstalled();
     // 显式点击「安装」时，安装失败必须明确报错，不能让面板误判为成功。
-    // ensure_haproxy（同步前自动准备）则保持原有语义，由调用方自行判断 installed。
+    if (kind==='ensure_haproxy' && (!r.ok || !ok)) throw Error('HAProxy 安装失败或超时，已停止同步');
     const explicit = kind === 'haproxy_manage';
     return {
       ok: explicit ? ok : undefined,

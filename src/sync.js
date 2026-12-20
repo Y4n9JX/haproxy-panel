@@ -250,44 +250,29 @@ async function probeTestServer(server, timeoutMs) {
   };
 }
 
-/**
- * 探针通道的「确保 haproxy 已安装」准备步骤。
- *
- * 设计要点（避免踩坑）：
- *  - 探针离线（agent_status 非 online 或心跳超时）时直接跳过，
- *    不能干等：否则一台掉线机器会把整个分组的自动同步拖住整个超时窗口。
- *  - 等待窗口必须短。agent 正常 5 秒轮询一次，给 30 秒足够；
- *    超时按「跳过」处理而不是「失败」，不让环境检查阻断真正的配置同步。
- */
-async function probeEnsureHaproxy(server, opts = {}) {
-  let ensureMsg = '';
+async function ensureEnvironment(server,group,check) {
+  const log={serverId:server.id,serverName:server.name,groupId:server.group_id,
+    groupName:group?.name,action:'ensure-haproxy',changes:{}};
   try {
-    if (!probe.isProbeOnline(server)) {
-      ensureMsg = '探针离线，跳过 haproxy 环境检查';
-    } else {
-      const t = probe.createTask(server.id, 'ensure_haproxy', {});
-      const timeout = Number(process.env.PROBE_ENSURE_TIMEOUT_MS || 30 * 1000);
-      const d = await probe.waitTask(t.id, timeout);
-      if (d && d.status === 'ok' && d.result) {
-        ensureMsg = d.result.message || '';
-        if (d.result.newly_installed) ensureMsg = '已自动安装 haproxy: ' + ensureMsg;
-      } else if (d && d.status === 'error') {
-        ensureMsg = 'haproxy 环境检查失败: ' + (d.error || '');
-      } else if (d && d.status === 'timeout') {
-        // 超时任务标记掉，避免残留 pending 影响后续
-        ensureMsg = 'haproxy 环境检查超时（agent 未响应），继续同步';
-      } else {
-        ensureMsg = 'haproxy 环境检查未完成，继续同步';
-      }
-    }
-    if (ensureMsg) logSync({
-      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: opts.groupName,
-      action: 'ensure-haproxy', status: 'ok', message: ensureMsg, changes: {},
-    });
+    const message=await check();
+    logSync({...log,status:'ok',message});
+    return message;
   } catch (e) {
-    ensureMsg = 'haproxy 环境检查异常: ' + e.message;
+    logSync({...log,status:'error',message:e.message});
+    throw e;
   }
-  return ensureMsg;
+}
+
+async function probeEnsureHaproxy(server,group) {
+  return ensureEnvironment(server,group,async()=>{
+    if (!probe.isProbeOnline(server)) throw Error('探针离线，已停止同步');
+    const t=probe.createTask(server.id,'ensure_haproxy',{});
+    const d=await probe.waitTask(t.id,Number(process.env.PROBE_ENSURE_TIMEOUT_MS || 30000));
+    if (d?.status!=='ok' || d.result?.installed!==true || d.result.ok===false) {
+      throw Error(d?.error || d?.result?.message || '未确认 HAProxy 安装成功，已停止同步');
+    }
+    return d.result.message || 'HAProxy 已安装';
+  });
 }
 
 /**
@@ -315,7 +300,7 @@ async function probeCheckRemote(serverId, opts = {}) {
 }
 
 /**
- * 探针通道的同步：渲染 -> 交由 agent 备份/写入/校验/reload。
+ * 探针通道的同步：渲染 -> 交由 agent 校验/备份/替换/reload。
  * agent 负责失败回滚，中心只负责记录日志。
  */
 async function probeSyncServer(server, group, opts = {}) {
@@ -348,7 +333,7 @@ async function probeSyncServer(server, group, opts = {}) {
   // 与 SSH 模式保持一致：默认开启，ensureHaproxy===false 时跳过。
   let ensureMsg = '';
   if (!dryRun && opts.ensureHaproxy !== false) {
-    ensureMsg = await probeEnsureHaproxy(server, { groupName: group?.name });
+    ensureMsg = await probeEnsureHaproxy(server, group);
   }
 
   versions.saveVersion(server.id,remote,{source:'before-sync',message:'同步前的远端配置'});
@@ -423,7 +408,7 @@ async function checkRemote(serverId, opts = {}) {
   };
 }
 
-/** 同步：渲染 -> 备份 -> 下发 -> 校验 -> reload */
+/** 同步：渲染 -> 校验候选文件 -> 备份 -> 替换 -> reload */
 async function syncServer(serverId, opts = {}) {
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
   if (!server) throw new Error('server not found');
@@ -477,61 +462,48 @@ async function syncTarget(server,opts) {
   // 同步前确保目标机已安装 haproxy（没有则安装发行版最新版）
   let ensureMsg = '';
   if (!dryRun && opts.ensureHaproxy !== false) {
-    const chk = await ssh.sshExec(server, 'command -v haproxy >/dev/null 2>&1 && echo YES || echo NO');
-    const has = /YES/.test(chk.stdout || '');
-    if (!has) {
-      const inst = await ssh.sshExec(server,
-        'apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy >/dev/null 2>&1 || yum install -y haproxy >/dev/null 2>&1 || dnf install -y haproxy >/dev/null 2>&1 || apk add --no-cache haproxy >/dev/null 2>&1; command -v haproxy >/dev/null 2>&1 && echo INSTALLED || echo FAILED',
-        { timeout: 600000 });
-      ensureMsg = /INSTALLED/.test(inst.stdout || '') ? '已自动安装 haproxy' : 'haproxy 安装失败';
-    } else {
-      ensureMsg = 'haproxy 已安装';
+    ensureMsg=await ensureEnvironment(server,group,async()=>{
+      const chk=await ssh.sshExec(server,'if command -v haproxy >/dev/null; then echo YES; else echo NO; fi');
+      if (!chk.ok || !['YES','NO'].includes(chk.stdout.trim())) throw Error('HAProxy 环境检查失败');
+      if (chk.stdout.trim()==='YES') return 'HAProxy 已安装';
+      const install=await ssh.sshExec(server,
+        '( (apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy) || yum install -y haproxy || dnf install -y haproxy || apk add --no-cache haproxy ) && command -v haproxy',
+        {timeout:600000});
+      if (!install.ok) throw Error('HAProxy 安装失败，已停止同步');
+      return '已自动安装 HAProxy';
+    });
+  }
+
+  const file=ssh.shellQuote(server.config_path);
+  const candidate=server.config_path+'.candidate.'+uid();
+  const temp=ssh.shellQuote(candidate);
+  const backupPath=server.config_path+'.bak.'+uid();
+  const backup=ssh.shellQuote(backupPath);
+  const current=await ssh.sshReadFileResult(server,server.config_path);
+  if (!current.ok && current.kind!=='not_found') throw Error('无法确认当前配置，已停止同步');
+  const backupOk=current.ok;
+  const prepare=backupOk ? `cp -p ${file} ${backup} && chown --reference=${file} ${temp} && chmod --reference=${file} ${temp}` : `test ! -e ${file}`;
+  try {
+    const w=await ssh.sshWriteFile(server,candidate,local);
+    if (!w.ok) throw Error('写入候选配置失败');
+    const check=await ssh.sshCheckConfig(server,candidate);
+    if (!check.ok) throw Error('候选配置校验失败，正式配置未变。'+check.output);
+    if (!db.prepare('SELECT sync_enabled FROM servers WHERE id=?').get(server.id)?.sync_enabled) {
+      return {ok:true,skipped:true,message:'该服务器已关闭配置同步'};
     }
-    logSync({
-      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
-      action: 'ensure-haproxy', status: 'ok', message: ensureMsg, changes: {},
-    });
-  }
-
-  if (!db.prepare('SELECT sync_enabled FROM servers WHERE id=?').get(server.id)?.sync_enabled) {
-    return {ok:true,skipped:true,message:'该服务器已关闭配置同步'};
-  }
-  versions.saveVersion(server.id,remote,{source:'before-sync',message:'同步前的远端配置'});
-  // 1. 备份
-  const backupPath = `${server.config_path}.bak.${Date.now()}`;
-  let backupOk = false;
-  if (remote !== null) {
-    const b = await ssh.sshExec(server, `cp ${JSON.stringify(server.config_path)} ${JSON.stringify(backupPath)}`);
-    backupOk = b.ok;
-    if (!backupOk) throw Error('备份失败，已停止同步');
-  }
-
-  // 2. 写入
-  const w = await ssh.sshWriteFile(server, server.config_path, local);
-  if (!w.ok) {
-    logSync({
-      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
-      action: 'sync', status: 'error', message: `写入失败: ${w.stderr.trim()}`, changes: diff,
-    });
-    return { ok: false, error: `写入失败: ${w.stderr.trim()}`, diff };
-  }
-
+    if (backupOk) versions.saveVersion(server.id,current.content,{source:'before-sync',message:'同步前的远端配置'});
+    const commit=await ssh.sshExec(server,`test ! -L ${file} && ${prepare} && mv -f ${temp} ${file}`);
+    if (!commit.ok) throw Error('备份或原子替换失败，请检查路径及文件权限');
+  } catch(e) {
+    logSync({serverId:server.id,serverName:server.name,groupId:server.group_id,groupName:group?.name,
+      action:'sync',status:'error',message:e.message,changes:diff});
+    throw e;
+  } finally { await ssh.sshExec(server,`rm -f ${temp}`).catch(()=>{}); }
   async function rollback() {
-    const file = JSON.stringify(server.config_path);
-    const restore = backupOk ? `cp ${JSON.stringify(backupPath)} ${file}` : `rm -f ${file}`;
+    const restore=backupOk ? `cp -p ${backup} ${temp} && mv -f ${temp} ${file}` : `rm -f ${file}`;
     try { return (await ssh.sshExec(server,restore)).ok; } catch { return false; }
   }
-  // 3. 语法校验（失败则回滚）
-  const check = await ssh.sshCheckConfig(server, server.config_path);
-  if (!check.ok) {
-    const rolledBack=await rollback();
-    const error=`语法校验失败，${rolledBack?'已回滚':'回滚失败'}，${check.output}`;
-    logSync({serverId:server.id,serverName:server.name,groupId:server.group_id,groupName:group?.name,
-      action:'sync',status:'error',message:error,changes:diff});
-    return {ok:false,error,diff,rolledBack};
-  }
 
-  // 4. reload
   let reloadMsg = '无需重载';
   if (opts.reload !== false) {
     const cmd = server.reload_cmd || `systemctl reload ${server.service_name}`;

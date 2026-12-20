@@ -133,27 +133,28 @@ function flowDays(flow={}) {
   const cell=r=>r?`<td><b>${flowValue(r.bytes)}</b>${flowDirections(r)}${flowHistory(r)}</td>`:'<td>—</td>';
   return `<div class="panel"><h3>每日流量</h3>${days.length?`<div class="flow-scroll"><table>
     <thead><tr><th>日期</th><th>443 IPv4</th><th>443 IPv6</th><th>443 入口合计</th><th>SNI 后端合计</th></tr></thead><tbody>
-    ${days.map(day=>{const d=daily.get(day);return `<tr><td>${esc(day)}${d?.partial?'<div class="hint">部分采样</div>':''}</td>
+    ${days.map(day=>{const d=daily.get(day);return `<tr><td>${esc(day)}${d?.estimated||totals.get(day)?.estimated?'<div class="hint">含跨日估算</div>':d?.partial?'<div class="hint">部分采样</div>':''}</td>
       ${['v4','v6',''].map(f=>cell(d&&entranceFlow([d],f))).join('')}${cell(totals.get(day))}</tr>`}).join('')}</tbody></table></div>`:'<div class="empty">等待采样</div>'}</div>`;
 }
 function trafficChecks(checks=[]) {
   const labels={incomplete:'IP 采样不完整',waiting:'等待采样',warn:'差异较大',ok:'正常',stale:'采样过期'};
   const rows=checks.map(r=>{
     const a=r.audit||{};
-    const status=Date.now()-Date.parse(r.sampled_at)>60000?'stale':a.status||'waiting';
+    const status=Date.now()-Date.parse(r.sampled_at)>60000?'stale':a.status==='ok'&&!a.pairs?'waiting':a.status||'waiting';
     return {...r,a,status};
   });
   const warn=rows.filter(r=>r.status==='warn').length;
   const ok=rows.filter(r=>r.status==='ok').length;
   const groups=new Map(state.groups.map(g=>[g.id,g.name]));
   return `<details class="panel" ${warn?'open':''}>
-    <summary style="cursor:pointer">前后端流量核对 · 正常 ${ok} 台 · <span style="color:${warn?'#e6a23c':'inherit'}">差异较大 ${warn} 台</span> · 待核对 ${rows.length-ok-warn} 台</summary>
-    <p class="hint">最近 4 个采样间隔，分别核对上传与下载。两个方向的差额合计达到 1 MiB 且超过 5% 时提示。重载后重新采样。</p>
-    <div style="overflow:auto"><table><thead><tr><th>分组</th><th>服务器</th><th>状态</th><th>差额</th><th>差异率</th><th>最近采样</th></tr></thead>
+    <summary style="cursor:pointer">443 三方流量核对 · 正常 ${ok} 台 · <span style="color:${warn?'#e6a23c':'inherit'}">差异较大 ${warn} 台</span> · 待核对 ${rows.length-ok-warn} 台</summary>
+    <p class="hint">最近 4 个采样间隔，逐对核对 IPv4 + IPv6、入口和后端的上传与下载，展示最大异常差额。任一方向或双向合计差额达到 1 MiB 且对应比例超过 5% 时提示。重载后重新采样。</p>
+    <div style="overflow:auto"><table><thead><tr><th>分组</th><th>服务器</th><th>状态</th><th>核对明细</th><th>差额</th><th>差异率</th><th>最近采样</th></tr></thead>
     <tbody>${rows.map(({name,group_id,status,a,sampled_at})=>{
       const ready=status==='warn'||status==='ok';
       return `<tr><td>${esc(groups.get(group_id)||'—')}</td><td>${esc(name)}</td>
         <td style="color:${status==='warn'?'#e6a23c':'inherit'}">${labels[status]}</td>
+        <td>${ready?(a.pairs||[]).map(p=>esc(p.label)+(p.directions?.length?' · '+esc(p.directions.join('/'))+'异常':'')+' '+fmtBytes(p.errors)+' ('+p.pct.toFixed(2)+'%)').join('<br>'):'—'}</td>
         <td>${ready?fmtBytes(a.errors):'—'}</td><td>${ready?a.pct.toFixed(2)+'%':'—'}</td>
         <td>${esc(new Date(sampled_at).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}))}</td></tr>`;
     }).join('')}</tbody></table></div></details>`;
@@ -499,8 +500,9 @@ async function loadDailyStatsQuiet(days) {
  */
 function healthTagDebounced(s) {
   if (!liveHealth(s)) return '<span class="tag">离线 · 已过期</span>';
+  if (s.stats_at && !freshSample(s)) return '<span class="tag warn">采样过期</span>';
   const st = s && s.stats;
-  if (!st) return '<span class="tag">无数据</span>';
+  if (!s.stats_at || !st) return '<span class="tag">无数据</span>';
   const up = Number(st.srv_up || 0), down = Number(st.srv_down || 0), total = Number(st.srv_total || 0);
   const abn = abnormalList(st);
   const beAbn = (Array.isArray(st.backends) ? st.backends : []).filter(b => b.backend_abnormal).map(b => b.name);

@@ -320,6 +320,7 @@ if (!db.prepare('PRAGMA table_info(split443)').all().some(c=>c.name==='v4_down')
       COMMIT;`);
   } catch(e) { db.exec('ROLLBACK'); throw e; }
 }
+for (const table of ['split443','backend443']) ensureColumn(table,'estimated','INTEGER NOT NULL DEFAULT 0');
 ensureColumn('daily_stats','scope443','INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE TABLE IF NOT EXISTS daily_pre443 AS SELECT * FROM daily_stats WHERE 0');
 ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");

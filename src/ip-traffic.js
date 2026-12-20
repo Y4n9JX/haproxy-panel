@@ -1,6 +1,6 @@
 'use strict';
 const { isIP } = require('node:net');
-const { dayOf } = require('./daily');
+const { dayOf, portions } = require('./daily');
 
 // Only edit the frontends/listens that contain our 443 counter rule.
 function continuous(content) {
@@ -69,30 +69,37 @@ function record(db, server, data, ts, prev) {
   const insert = db.prepare(`INSERT INTO ip_traffic_daily(server_id,day,ip,family,in_bytes,out_bytes,updated_at)
     VALUES(?,?,?,?,?,?,?) ON CONFLICT(server_id,day,ip) DO UPDATE SET
     in_bytes=in_bytes+excluded.in_bytes,out_bytes=out_bytes+excluded.out_bytes,updated_at=excluded.updated_at`);
-  const seen = new Set();
-  const up={4:0,6:0},down={4:0,6:0};
-  for (const row of data.rows) {
-    if (!row || !isIP(row.ip) || seen.has(row.ip) ||
-        ![row.in_bytes,row.out_bytes].every(v=>Number.isSafeInteger(v) && v>=0)) continue;
-    seen.add(row.ip);
-    const last = before.get(row.ip);
-    const diff = key => !hasBaseline ? 0 : last && row[key]>=last[key] ? row[key]-last[key] : row[key];
-    const family=isIP(row.ip),upload=diff('in_bytes'),download=diff('out_bytes');
-    up[family]+=upload;
-    down[family]+=download;
-    insert.run(server.id,dayOf(ts),row.ip,family,upload,download,ts);
-  }
-  if (hasBaseline) {
-    const gap = !server.stats_at || (dayOf(ts)!==dayOf(server.stats_at) && Date.parse(ts)-Date.parse(server.stats_at)>25000) || Date.parse(ts)-Date.parse(server.stats_at)>600000;
-    db.prepare(`INSERT INTO split443(server_id,group_id,day,v4,v6,v4_down,v6_down,partial) VALUES(?,?,?,?,?,?,?,?)
+  const reset=hasBaseline && (prev.pid!==data.pid || data.rows.some(r=>{
+    const old=before.get(r.ip);
+    return old && (r.in_bytes<old.in_bytes || r.out_bytes<old.out_bytes);
+  }));
+  const parts=portions(server.stats_at,ts,!hasBaseline || reset);
+  const totals=[0,0];
+  for (const part of parts) {
+    const up={4:0,6:0},down={4:0,6:0};
+    for (const row of data.rows) {
+      const last = before.get(row.ip);
+      const diff = key => !hasBaseline ? 0 : last && row[key]>=last[key] ? row[key]-last[key] : row[key];
+      const family=isIP(row.ip), upload=part.take(diff('in_bytes')), download=part.take(diff('out_bytes'));
+      up[family]+=upload;
+      down[family]+=download;
+      insert.run(server.id,part.day,row.ip,family,upload,download,ts);
+    }
+    if (!hasBaseline) continue;
+    totals[0]+=up[4]+up[6];
+    totals[1]+=down[4]+down[6];
+    const gap = !server.stats_at || part.estimated || Date.parse(ts)-Date.parse(server.stats_at)>600000;
+    db.prepare(`INSERT INTO split443(server_id,group_id,day,v4,v6,v4_down,v6_down,partial,estimated) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(server_id,group_id,day) DO UPDATE SET v4=v4+excluded.v4,v6=v6+excluded.v6,
-      v4_down=v4_down+excluded.v4_down,v6_down=v6_down+excluded.v6_down,partial=max(partial,excluded.partial)`)
-      .run(server.id,server.group_id ?? db.prepare('SELECT group_id FROM servers WHERE id=?').get(server.id).group_id,dayOf(ts),up[4],up[6],down[4],down[6],Number(gap || prev.pid!==data.pid ||
-        data.status!=='ok' || prev.status!=='ok' || !prev.baseline_ready && dayOf(server.stats_at || ts)===dayOf(ts)));
+      v4_down=v4_down+excluded.v4_down,v6_down=v6_down+excluded.v6_down,partial=max(partial,excluded.partial),
+      estimated=max(estimated,excluded.estimated)`)
+      .run(server.id,server.group_id ?? db.prepare('SELECT group_id FROM servers WHERE id=?').get(server.id).group_id,part.day,up[4],up[6],down[4],down[6],Number(gap || reset ||
+        data.status!=='ok' || prev.status!=='ok' || !prev.baseline_ready && dayOf(server.stats_at || ts)===part.day),Number(part.estimated));
   }
+  return hasBaseline && !reset ? totals : null;
 }
 
-function recordBackends(db,id,stats,previous,ts,groupId) {
+function recordBackends(db,id,stats,previous,ts,groupId,priorTs) {
   if (!stats.backend_status || !previous?.backend_status) return;
   const select = st => {
     const names=new Set(st.backend_names || []);
@@ -100,9 +107,9 @@ function recordBackends(db,id,stats,previous,ts,groupId) {
       [b.bin,b.bout].every(n=>Number.isSafeInteger(n) && n>=0)).map(b=>[b.name,b]));
   };
   const before=select(previous);
-  const insert=db.prepare(`INSERT INTO backend443(server_id,group_id,day,name,bytes,upload,download) VALUES(?,?,?,?,?,?,?)
+  const insert=db.prepare(`INSERT INTO backend443(server_id,group_id,day,name,bytes,upload,download,estimated) VALUES(?,?,?,?,?,?,?,?)
     ON CONFLICT(server_id,group_id,day,name) DO UPDATE SET bytes=bytes+excluded.bytes,
-    upload=coalesce(upload,0)+excluded.upload,download=coalesce(download,0)+excluded.download`);
+    upload=coalesce(upload,0)+excluded.upload,download=coalesce(download,0)+excluded.download,estimated=max(estimated,excluded.estimated)`);
   const restarted=stats.destinations?.pid && previous.destinations?.pid &&
     stats.destinations.pid!==previous.destinations.pid;
   for(const [name,b] of select(stats)) {
@@ -110,13 +117,16 @@ function recordBackends(db,id,stats,previous,ts,groupId) {
     if (!old) continue;
     const diff=k=>restarted || b[k]<old[k] ? b[k] : b[k]-old[k];
     const upload=diff('bin'),download=diff('bout');
-    insert.run(id,groupId,dayOf(ts),name,upload+download,upload,download);
+    for (const part of portions(priorTs,ts,restarted || b.bin<old.bin || b.bout<old.bout)) {
+      const u=part.take(upload),d=part.take(download);
+      insert.run(id,groupId,part.day,name,u+d,u,d,Number(part.estimated));
+    }
   }
 }
 
 const entranceSums=`sum(v4) v4,sum(v6) v6,sum(v4_down) v4_down,sum(v6_down) v6_down,
-  max(down_partial) down_partial,max(partial) partial`;
-const backendSums=`sum(bytes) bytes,sum(upload) upload,sum(download) download,
+  max(estimated) estimated,max(down_partial) down_partial,max(partial) partial`;
+const backendSums=`max(estimated) estimated,sum(bytes) bytes,sum(upload) upload,sum(download) download,
   sum(bytes-coalesce(upload,0)-coalesce(download,0)) unsplit`;
 
 function report(db,days=1,id='',iso=new Date().toISOString(),group='') {

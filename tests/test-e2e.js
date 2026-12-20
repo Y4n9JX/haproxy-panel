@@ -1,6 +1,6 @@
 /**
  * 端到端测试：真实 agent 进程 + 面板
- * 覆盖：注册自动读取现有配置 -> 轮询取任务 -> read_config -> apply_config 校验失败回滚
+ * 覆盖：注册自动读取现有配置 -> 轮询取任务 -> read_config -> 候选配置校验失败阻止发布
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -97,11 +97,13 @@ async function waitReady() {
     const sid = s.json.id;
     const installToken = s.json.install.token;
 
+    // 隔离包管理器和服务，仅模拟已安装的校验器。
+    fs.writeFileSync(path.join(FAKE_CFG_DIR,'haproxy'),'#!/bin/sh\nif [ "$1" = -c ]; then exit 1; fi\necho HAProxy\n',{mode:0o755});
     // 启动真实 agent
     agent = spawn(process.execPath, [path.join(ROOT, 'agent/haproxy-agent.js'),
       '--panel', BASE, '--token', installToken, '--state', AGENT_STATE,
       '--config-path', FAKE_CFG, '--service-name', 'haproxy'],
-      { stdio: ['ignore', 'pipe', 'pipe'] });
+      { env:{...process.env,PATH:FAKE_CFG_DIR+path.delimiter+process.env.PATH,HAPROXY_AGENT_AUTO_UPDATE:'0'},stdio: ['ignore', 'pipe', 'pipe'] });
     agent.stdout.on('data', d => { agentLog += d; process.stdout.write('  [agent] ' + d); });
     agent.stderr.on('data', d => { agentLog += d; process.stdout.write('  [agent!] ' + d); });
 
@@ -128,15 +130,15 @@ async function waitReady() {
     const df = await api('GET', '/api/servers/' + sid + '/diff', undefined, auth);
     ok(df.status === 200 && df.json.mode === 'probe', 'diff 走探针通道', df.json && df.json.mode);
 
-    // apply_config：本机无 haproxy -> 语法校验失败 -> 应回滚
+    // apply_config：候选校验失败，原件不变
     const grp2 = await api('PUT', '/api/groups/' + g.json.id, { template: 'global\n  daemon\n\nfrontend fe_x\n  bind *:8081\n' }, auth);
     ok(grp2.status === 200, '设置分组模板', grp2.status);
 
     const sy = await api('POST', '/api/servers/' + sid + '/sync', { reload: true }, auth);
     console.log('  INFO  sync 结果: ' + JSON.stringify(sy.json).slice(0, 400));
-    ok(sy.status === 200 && sy.json.ok === false && sy.json.rolledBack === true, 'apply_config 校验失败并自动回滚', sy.json);
+    ok(sy.status === 200 && sy.json.ok === false && sy.json.rolledBack === false && /候选配置校验失败/.test(sy.json.error), '校验失败时拒绝下发', sy.json);
     const after = fs.readFileSync(FAKE_CFG, 'utf8');
-    ok(after === ORIG_CFG, '配置文件内容未被破坏（已回滚）', { len: after.length });
+    ok(after === ORIG_CFG, '原配置未被覆盖', { len: after.length });
 
     // 日志
     const logs = await api('GET', '/api/logs', undefined, auth);

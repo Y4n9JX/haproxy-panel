@@ -121,7 +121,7 @@ async function sshExec(server, command, opts = {}) {
 async function sshWriteFile(server, remotePath, content) {
   const b64 = Buffer.from(content, 'utf8').toString('base64');
   const q = shellQuote(remotePath);
-  const cmd = `echo ${b64} | base64 -d > ${q} && chmod 600 ${q}`;
+  const cmd = `umask 077; echo ${b64} | base64 -d > ${q} && chmod 600 ${q}`;
   return sshExec(server, cmd);
 }
 

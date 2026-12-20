@@ -106,7 +106,7 @@ let sseTimer = null;
 let sseEs = null;
 
 let refreshing=false, refreshPending=false, fullRefresh=false;
-let lastRefresh=0;
+let lastRefresh=0,lastDiskRefresh=0;
 
 async function refreshLive(samplesOnly=false) {
   if (!samplesOnly) fullRefresh=true;
@@ -122,6 +122,10 @@ async function refreshLive(samplesOnly=false) {
         await loadAll();
       } else {
         state.servers=await apiGet('/api/servers');
+        if (view==='overview' && Date.now()-lastDiskRefresh>60000) {
+          state.stats=await apiGet('/api/stats');
+          lastDiskRefresh=Date.now();
+        }
         if (view==='traffic') await loadDailyStatsQuiet(state.trafficDays);
         if (state.view!==view) continue;
       }
@@ -357,6 +361,9 @@ function viewOverview() {
     <div class="card"><div class="lbl">分组</div><div class="num">${st.groups || 0}</div></div>
     <div class="card"><div class="lbl">服务器</div><div class="num">${total}</div></div>
     <div class="card"><div class="lbl">已启用</div><div class="num">${enabled}</div></div>
+    <div class="card"><div class="lbl">面板数据分区</div>
+      <div class="num" style="color:${st.disk?.percent>=90?'#ef5959':st.disk?.percent>=85?'#e6a23c':'inherit'}">${st.disk?st.disk.percent+'%':'—'}</div>
+      <div class="hint">${st.disk?'可用 '+fmtBytes(st.disk.available)+' · 90% 告警':'未获取磁盘用量'}</div></div>
     <div class="card"><div class="lbl">最近同步</div><div class="num" style="font-size:15px;padding-top:8px">${lastSync ? fmtTime(lastSync.created_at) : '—'}</div></div>
   </div>
   <div class="panel"><h3>按分组概览</h3>
@@ -443,11 +450,11 @@ function flowCell(s,backend=false) {
   const muted=t=>'<span class="hint">'+t+'</span>';
   if (!s.online && !d && !b) return muted('离线 · 暂无数据');
   if (!s.stats?.backend_status) return muted('暂无 443 采样');
-  if (backend) return b?`<b>${fmtBytes(b.bytes)}</b>
+  if (backend) return b?`<b>${fmtBytes(b.bytes)}</b> ${freshSample(s)?'':muted('上次采样')}
     ${flowDirections(b)}${flowHistory(b)}
     <button class="btn sm" onclick="showTraffic('${s.id}')">查看各后端</button>`:muted('等待后端采样');
   if (!d) return muted(s.stats?.destinations?.status==='ok'?'等待第二次采样':'尚未采集 IPv4 / IPv6');
-  const stale=!s.online||s.stats?.destinations?.status!=='ok';
+  const stale=!freshSample(s)||s.stats?.destinations?.status!=='ok';
   const total=entranceFlow([d]);
   const line=f=>`<div class="hint">IPv${f}　${flowValue(entranceFlow([d],'v'+f).bytes)}</div>`;
   return `<div><b>${flowValue(total.bytes)}</b> ${muted(stale?'上次采样':d.partial?'部分采样':'')}</div>
@@ -486,6 +493,10 @@ function serverRowHtml(s) {
 }
 
 /** 分组汇总统计 */
+function freshSample(s) {
+  const age=Date.now()-Date.parse(s.stats_at);
+  return liveHealth(s) && !s.health?.stale && age>=-5000 && age<=60000;
+}
 function liveHealth(s) {
   if (!s) return false;
   if (s.management_mode==='ssh') return true;
@@ -499,6 +510,7 @@ function groupSummary(ss) {
     bIn += Number(st.backend_in_bytes || 0); bOut += Number(st.backend_out_bytes || 0);
     if (!liveHealth(s)) return;
     online++;
+    if (!freshSample(s)) return;
     up += Number(st.srv_up || 0); down += Number(st.srv_down || 0); total += Number(st.srv_total || 0);
   });
   return { inB, outB, bIn, bOut, online, up, down, total, count: ss.length };
@@ -1638,7 +1650,7 @@ window.showTraffic = async function (id) {
   let d;
   try { d = await apiGet('/api/servers/' + id + '/stats?limit=60'); }
   catch (e) { openModal('流量统计', '<div class="hint">加载失败：' + esc(e.message) + '</div>'); return; }
-  const cur = d.current || null;
+  const cur = freshSample({...s,stats_at:d.current_at,health:null}) ? d.current : null;
   const bes = (cur?.backends || []).filter(b=>cur.backend_names?.includes(b.name));
 
   // 异常后端徽标
@@ -1704,6 +1716,7 @@ window.showTraffic = async function (id) {
     ${flowDays(d.flow)}
     <div class="hint">最近采样 ${esc(fmtTime(d.current_at))} · 当前连接 ${s.online&&cur?fmtCount(cur.current_sessions):'—'} · 累计会话 ${cur?fmtCount(cur.sessions):'—'}</div>
     <div class="panel"><h3>SNI 后端健康与运行累计</h3>
+      ${!cur?'<div class="hint">暂无有效实时采样，已隐藏旧健康状态</div>':''}
       <table><thead><tr><th>后端服务器</th><th>转发到</th><th>状态</th><th>检查</th><th>上次检查</th><th>收发合计</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
       <tbody>${beRows || '<tr><td colspan="8" class="hint">暂无数据</td></tr>'}</tbody></table>
     </div>
