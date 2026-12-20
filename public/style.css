@@ -42,6 +42,9 @@ tr:hover td{background:rgba(255,255,255,.02)}
 .tag.err{background:rgba(239,83,80,.14);color:var(--err);border-color:rgba(239,83,80,.35)}
 .tag.warn{background:rgba(240,180,41,.14);color:var(--warn);border-color:rgba(240,180,41,.35)}
 .mono{font-family:"Cascadia Code",Consolas,monospace;font-size:12px}
+.server-host,.server-ipv6{display:block;max-width:26ch;white-space:normal;overflow-wrap:anywhere}
+.server-ipv6{color:var(--acc);line-height:1.4}
+.server-host+.server-ipv6,.server-ipv6+.server-ipv6{margin-top:3px}
 
 .panel{background:var(--bg2);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:16px}
 .panel h3{margin:0 0 12px;font-size:14px;font-weight:600}

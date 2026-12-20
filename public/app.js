@@ -159,20 +159,28 @@ function fmtTime(t) {
   const d = new Date(t);
   return isNaN(d) ? t : d.toLocaleString('zh-CN', { hour12: false });
 }
-/** 服务器地址显示：SSH 模式为 user@host:port，探针模式为服务器 IP（副行显示 hostname） */
 function serverAddr(s) {
-  if (s.management_mode === 'ssh') {
-    return '<span class="mono">' + esc(s.username) + '@' + esc(s.host) + ':' + (s.ssh_port || 22) + '</span>';
-  }
-  const ip = String(s.host || '').trim();
-  let hn = '';
+  const host = String(s.host || '').trim();
+  const ssh = s.management_mode === 'ssh';
+  let info = {};
   try {
-    const info = typeof s.agent_info === 'string' ? JSON.parse(s.agent_info) : (s.agent_info || {});
-    hn = String(info.hostname || '').trim();
-  } catch (e) { hn = ''; }
-  if (!ip) return '<span class="mono">—</span>';
-  return '<span class="mono">' + esc(ip) + '</span>' +
-    (hn ? '<div class="hint" title="主机名">' + esc(hn) + '</div>' : '');
+    info = (typeof s.agent_info === 'string' ? JSON.parse(s.agent_info) : s.agent_info) || {};
+  } catch { /* older agents */ }
+  let primary = host;
+  if (ssh) primary = (s.username || '') + '@' + (host.includes(':') ? '[' + host + ']' : host) + ':' + (s.ssh_port || 22);
+  else if (host.includes(':')) {
+    try { primary = new URL('http://[' + host + ']/').hostname.slice(1,-1); } catch { /* keep host */ }
+  }
+  const addresses = Array.isArray(info.host_ipv6) ? info.host_ipv6 : [];
+  const extra = addresses.filter(ip => ip !== primary && ip !== host);
+  const lines = [];
+  if (primary) lines.push('<span class="mono server-host">' + esc(primary) + '</span>');
+  for (const ip of extra) {
+    lines.push('<div class="mono server-ipv6" title="IPv6">' + esc(ip) + '</div>');
+  }
+  if (!lines.length) lines.push('<span class="mono">—</span>');
+  if (!ssh && info.hostname) lines.push('<div class="hint" title="主机名">' + esc(info.hostname) + '</div>');
+  return lines.join('');
 }
 
 /** Agent 在线状态标签 */

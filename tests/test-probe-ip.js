@@ -84,6 +84,8 @@ const findSrv = (list, id) => (list || []).find(x => x.id === id);
       hostname: 'ipbox-1', machine_id: 'machine-ip-1',
       platform: 'linux', agent_version: '1.12.0',
       host_ip: '198.51.100.11',
+      host_ipv6: ['2001:db8::1', '2001:0DB8:0:0::1', '::1', 'fc00::1', 'fe80::1', '::ffff:192.0.2.1',
+                  '2001:db8::2', '2001:db8::2%eth0', '2001:bad', null],
     });
     ok(reg1.status === 200 && reg1.json.server_id, 'register 首次建档成功', reg1.json);
     const sid1 = reg1.json.server_id;
@@ -93,6 +95,19 @@ const findSrv = (list, id) => (list || []).find(x => x.id === id);
     let list = (await api('GET', '/api/servers', undefined, auth)).json;
     let s = findSrv(list, sid1);
     ok(s && s.host === '198.51.100.11', 'A. 建档后 host = agent 上报公网 IP', s && s.host);
+
+    ok(s?.agent_info?.host_ipv6?.join(',') === '2001:db8::1,2001:db8::2', 'IPv6 注册过滤、规范化、去重');
+    async function readServer() {
+      return findSrv((await api('GET', '/api/servers', undefined, auth)).json, sid1);
+    }
+    await api('POST', '/api/probe/poll', { probe_key: pk1, heartbeat: true, host_ipv6: ['2001:db8::3'] });
+    s = await readServer();
+    ok(s.host === '198.51.100.11' && s.agent_info.hostname === 'ipbox-1' &&
+      s.agent_info.host_ipv6?.join() === '2001:db8::3', 'IPv6 更新保留 IPv4 和主机名');
+    await api('POST', '/api/probe/poll', { probe_key: pk1 });
+    ok((await readServer()).agent_info.host_ipv6?.join() === '2001:db8::3', '普通轮询保留 IPv6');
+    await api('POST', '/api/probe/poll', { probe_key: pk1, heartbeat: true, host_ipv6: [] });
+    ok((await readServer()).agent_info.host_ipv6?.length === 0, '清空已移除的 IPv6 地址');
 
     /* ================= B. register 同机重装（machine_id + host 均相同）→ 幂等复用 ================= */
     const reg2 = await api('POST', '/api/probe/register', {

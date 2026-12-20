@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.13.0';
+const AGENT_VERSION = '1.13.1';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -95,8 +95,25 @@ function readDestinationStats(endpoint) {
   });
 }
 
+// Report assigned global unicast addresses independently of HAProxy activity.
+function detectHostIPv6() {
+  let interfaces;
+  try { interfaces = os.networkInterfaces(); }
+  catch { return undefined; } // A failed read must not clear the last good list.
+  const addresses = new Set();
+  for (const entries of Object.values(interfaces || {})) {
+    for (const { address, internal, family } of entries || []) {
+      if (internal || (family !== 'IPv6' && family !== 6)) continue;
+      if (/^[23][0-9a-f]{3}:/i.test(address) && require('node:net').isIPv6(address)) {
+        addresses.add(address.toLowerCase());
+      }
+    }
+  }
+  return [...addresses].sort();
+}
+
 if (require.main !== module) {
-  module.exports = { parseDestinationStats, readDestinationStats };
+  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6 };
   return;
 }
 
@@ -561,6 +578,7 @@ async function register(opts) {
     hostname: os.hostname(),
     machine_id: detectMachineId(),
     host_ip: detectHostIp(),
+    host_ipv6: detectHostIPv6(),
     platform: os.platform() + ' ' + os.release(),
     agent_version: AGENT_VERSION,
     haproxy_version: haproxyVersion(),
@@ -1093,6 +1111,7 @@ async function handleTask(task) {
       service_name: detectServiceName(),
       machine_id: detectMachineId(),
       host_ip: detectHostIp(),
+      host_ipv6: detectHostIPv6(),
       syntax_ok: chk.ok,
       syntax_output: chk.output,
       stats: stats.ok ? stats : { ok: false, error: stats.error },
@@ -1360,6 +1379,7 @@ async function main() {
         try { hpInstalled = haproxyInstalled(); hpVersion = haproxyVersion(); } catch { /* ignore */ }
         await request('POST', '/api/probe/poll', {
           probe_key: probeKey, heartbeat: true, config_hash: hash, stats, host_ip: hostIpNow,
+          host_ipv6: detectHostIPv6(),
           haproxy_installed: hpInstalled, haproxy_version: hpVersion,
         }).catch(() => {});
       }

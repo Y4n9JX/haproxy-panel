@@ -109,7 +109,19 @@ function isPrivateIp(ip) {
   return false;
 }
 
-function register({ install_token, group_token, probe_key, hostname, platform, agent_version, haproxy_version, config_path, service_name, config_content, machine_id, host_ip, remote_ip }) {
+// Keep display addresses separate from host, which also identifies managed nodes.
+function normalizeHostIPv6(values) {
+  if (!Array.isArray(values)) return undefined;
+  const ips = new Set();
+  for (const ip of values) {
+    if (typeof ip !== 'string' || !/^[23][0-9a-f]{3}:[0-9a-f:.]+$/i.test(ip) ||
+        !require('node:net').isIPv6(ip)) continue;
+    ips.add(new URL('http://[' + ip + ']/').hostname.slice(1,-1));
+  }
+  return [...ips].sort();
+}
+
+function register({ install_token, group_token, probe_key, hostname, platform, agent_version, haproxy_version, config_path, service_name, config_content, machine_id, host_ip, host_ipv6, remote_ip }) {
   let server = null;
   let consumed = null;
 
@@ -153,6 +165,7 @@ function register({ install_token, group_token, probe_key, hostname, platform, a
     hostname: hostname || '',
     machine_id: machine_id || '',
     host_ip: effectiveHostIp,
+    host_ipv6: normalizeHostIPv6(host_ipv6) ?? parseJson(server.agent_info, {})?.host_ipv6 ?? [],
     platform: platform || '',
     haproxy_version: haproxy_version || '',
     config_path: config_path || server.config_path,
@@ -304,7 +317,16 @@ function cleanupStaleTasks() {
  * 机器换 IP（云厂商漂移 / 重装 / 换机）后，面板必须能自动纠正 host，
  * 否则面板永远显示旧 IP，SSH 模式也会连不上。
  */
-function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remoteIpRaw, heartbeatOnly=false) {
+function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remoteIpRaw, heartbeatOnly=false, hostIPv6) {
+  const addresses = normalizeHostIPv6(hostIPv6);
+  if (addresses) {
+    const row = db.prepare('SELECT agent_info FROM servers WHERE id = ?').get(serverId);
+    const info = parseJson(row?.agent_info, {}) || {};
+    if (JSON.stringify(info.host_ipv6) !== JSON.stringify(addresses)) {
+      db.prepare('UPDATE servers SET agent_info = ? WHERE id = ?')
+        .run(JSON.stringify({ ...info, host_ipv6: addresses }), serverId);
+    }
+  }
   // 超时清理（全局，不限于当前服务器）。
   // pending 与 running 都要处理：running 是 agent 已领取但执行中，若 agent 中途掉线，
   // 任务会永远卡在 running，导致面板侧 waitTask 一直等到超时。
