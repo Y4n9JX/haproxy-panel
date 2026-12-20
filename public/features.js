@@ -71,6 +71,9 @@ async function refreshTemplates() {
 }
 
 /* ---------------- 流量统计（每日汇总） ---------------- */
+function coverageTag(r) {
+  return r.coverage===0 ? ' <span class="tag">缺少采样</span>' : r.coverage===1 ? ' <span class="tag warn">部分采样</span>' : '';
+}
 function viewTraffic() {
   const rows = state.dailyStats || [];
   const sum = rows.reduce((a, r) => {
@@ -83,12 +86,12 @@ function viewTraffic() {
   return `
   <div class="row" style="margin-bottom:14px">
     <select id="t-days" onchange="loadDailyStats(this.value)">
-      <option value="7">最近 7 天</option>
-      <option value="30" selected>最近 30 天</option>
-      <option value="90">最近 90 天</option>
-      <option value="365">最近 1 年</option>
+      <option value="7" ${state.trafficDays===7?'selected':''}>最近 7 天</option>
+      <option value="30" ${state.trafficDays===30?'selected':''}>最近 30 天</option>
+      <option value="90" ${state.trafficDays===90?'selected':''}>最近 90 天</option>
+      <option value="365" ${state.trafficDays===365?'selected':''}>最近 1 年</option>
     </select>
-    <span class="hint">按天汇总，长期保留（原始明细仅保留少量，趋势不截断）。</span>
+    <span class="hint">香港时间 · 仅合计可核算流量。部分采样表示基准或时段有缺失。</span>
   </div>
   <div class="cards">
     <div class="card"><div class="lbl">443 总入站</div><div class="num">${fmtBytes(sum.in)}</div></div>
@@ -105,7 +108,8 @@ function viewTraffic() {
       const tot = Number(r.in_bytes || 0) + Number(r.out_bytes || 0);
       const pct = max > 0 ? Math.round(tot / max * 100) : 0;
       return `<tr>
-        <td style="white-space:nowrap">${esc(r.day)}</td>
+        <td style="white-space:nowrap">${esc(r.day)}${coverageTag(r)}</td>
+        ${r.coverage===0 ? '<td colspan="9">缺少原始采样，无法核算</td></tr>' : `
         <td><b>${fmtBytes(tot)}</b></td>
         <td>↓ ${fmtBytes(r.in_bytes)}</td>
         <td>↑ ${fmtBytes(r.out_bytes)}</td>
@@ -115,14 +119,15 @@ function viewTraffic() {
         <td>${r.servers}</td>
         <td>${r.srv_down ? `<span class="tag err">${r.srv_down}</span>` : '<span class="tag ok">0</span>'}</td>
         <td><div class="bar"><div class="bar-fill" style="width:${pct}%"></div></div></td>
-      </tr>`;
+      </tr>`}`;
     }).join('')}</tbody></table>` : '<div class="empty">暂无流量数据</div>'}
   </div>`;
 }
 
 window.loadDailyStats = async function (days) {
-  try { state.dailyStats = await apiGet('/api/daily-stats?days=' + (days || 30)); }
-  catch (e) { state.dailyStats = []; }
+  state.trafficDays=Number(days);
+  localStorage.setItem('hp.days',String(state.trafficDays));
+  await loadDailyStatsQuiet(state.trafficDays);
   render();
 };
 
@@ -247,7 +252,7 @@ window.toggleSel = function (id) {
   render();
 };
 window.toggleSelAll = function () {
-  const ids = state.servers.map(s => s.id);
+  const ids = visibleIds();
   if (state.selected.size === ids.length) state.selected.clear();
   else ids.forEach(i => state.selected.add(i));
   render();
@@ -364,7 +369,7 @@ window.showVersions = async function (serverId) {
         <td>${v.size ?? (v.content || '').length} B</td>
         <td style="color:var(--fg2)">${esc(v.message || '')}</td>
         <td class="row">
-          <button class="btn sm" onclick="versionDiff('${serverId}','${v.id}')">与当前差异</button>
+          <button class="btn sm" onclick="versionDiff('${serverId}','${v.id}')">与上次采集配置比较</button>
           <button class="btn sm" onclick="versionView('${v.id}')">查看</button>
           <button class="btn sm" onclick="versionRollback('${serverId}','${v.id}')">回滚</button>
           <button class="btn sm danger" onclick="versionDelete('${v.id}')">删除</button>
@@ -387,7 +392,7 @@ window.versionDiff = async function (serverId, vid) {
   try {
     const r = await apiGet('/api/servers/' + serverId + '/versions/' + vid + '/diff');
     const d = r.diff || {};
-    openModal('版本 #' + vid + ' 与当前配置的差异', `
+    openModal('版本 #' + vid + ' 与上次采集配置的差异', `
       <div class="row" style="margin-bottom:10px">
         <span class="tag ok">新增 ${d.added_count ?? (d.added || []).length} 行</span>
         <span class="tag err">删除 ${d.removed_count ?? (d.removed || []).length} 行</span>
@@ -414,9 +419,15 @@ window.versionDelete = async function (vid) {
   try { await apiDel('/api/versions/' + vid); toast('已删除', 'ok'); }
   catch (e) { toast(e.message, 'err'); }
 };
+let trafficRequest=0;
 async function loadDailyStatsQuiet(days) {
-  try { state.dailyStats = await apiGet('/api/daily-stats?days=' + (days || 30)); }
-  catch (e) { state.dailyStats = []; }
+  const request=++trafficRequest;
+  try {
+    const rows=await apiGet('/api/daily-stats?days='+days);
+    if (request===trafficRequest) state.dailyStats=rows;
+  } catch(e) {
+    if (request===trafficRequest) { state.dailyStats=[]; toast('流量统计读取失败','err'); }
+  }
 }
 /* ---------------- 后端健康去抖展示 ----------------
  * 后端 srv_down 是 HAProxy show stat 的瞬时快照，偶发抖动不应立刻标红。
@@ -425,6 +436,7 @@ async function loadDailyStatsQuiet(days) {
  *   debounced_down=0 且瞬时 down>0 -> 「瞬时异常（待确认）」
  */
 function healthTagDebounced(s) {
+  if (!liveHealth(s)) return '<span class="tag">离线 · 已过期</span>';
   const st = s && s.stats;
   if (!st) return '<span class="tag">无数据</span>';
   const up = Number(st.srv_up || 0), down = Number(st.srv_down || 0), total = Number(st.srv_total || 0);

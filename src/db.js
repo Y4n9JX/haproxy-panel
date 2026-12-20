@@ -250,6 +250,8 @@ function ensureColumn(table, col, decl) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`);
   }
 }
+ensureColumn('daily_stats','coverage','INTEGER NOT NULL DEFAULT -1');
+require('./daily').migrate(db);
 ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");
 ensureColumn('servers', 'last_seen', 'TEXT');
 ensureColumn('servers', 'agent_status', 'TEXT');
@@ -265,6 +267,18 @@ ensureColumn('servers', 'stats_at', 'TEXT');
 ensureColumn('servers', 'haproxy_installed', 'INTEGER DEFAULT 0');
 ensureColumn('servers', 'haproxy_version', "TEXT DEFAULT ''");
 ensureColumn('groups', 'template_id', "TEXT DEFAULT ''");
+db.exec(`CREATE INDEX IF NOT EXISTS idx_stats_sequence ON server_stats(server_id,id DESC);
+CREATE TABLE IF NOT EXISTS panel_migrations (name TEXT PRIMARY KEY);`);
+if (!db.prepare("SELECT 1 FROM panel_migrations WHERE name='initial_history'").get()) {
+  db.exec(`BEGIN IMMEDIATE;
+    INSERT INTO config_versions(server_id,server_name,group_id,content,source,message,created_at)
+    SELECT s.id,s.name,coalesce(s.group_id,''),s.last_config,'snapshot','历史补录 · 面板最后一次采集的配置',
+           coalesce(nullif(s.last_config_at,''),s.updated_at)
+    FROM servers s WHERE length(trim(s.last_config))>0
+      AND NOT EXISTS (SELECT 1 FROM config_versions v WHERE v.server_id=s.id);
+    INSERT INTO panel_migrations VALUES('initial_history');
+    COMMIT;`);
+}
 
 // 索引必须在补列之后创建，否则老库会因缺列而启动失败
 db.exec('CREATE INDEX IF NOT EXISTS idx_probe_key ON servers(probe_key)');

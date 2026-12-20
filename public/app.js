@@ -83,7 +83,7 @@ window.__hapParameterize = function (content, selected) {
 
 /* ============ state ============ */
 const state = { groups: [], servers: [], logs: [], stats: {}, view: (localStorage.getItem('hp.view') || 'overview'), user: null,
-  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], selected: new Set() };
+  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], trafficDays: [7,30,90,365].includes(Number(localStorage.getItem('hp.days'))) ? Number(localStorage.getItem('hp.days')) : 30, selected: new Set() };
 
 /* ============ 数据变更推送（SSE 优先，轮询兜底） ============ */
 
@@ -178,7 +178,7 @@ function serverAddr(s) {
 /** Agent 在线状态标签 */
 function agentTag(s) {
   // 后端已按心跳新鲜度算出 online；这里只做兼容兜底（旧接口无该字段时才看 agent_status）
-  const online = s.online !== undefined ? !!s.online : s.agent_status === 'online';
+  const online = liveHealth(s);
   const seen = s.last_seen ? fmtTime(s.last_seen) : '从未上线';
   if (online) return '<span class="tag ok">在线</span> <span class="hint" style="margin-left:4px">最后在线 ' + seen + '</span>';
   if (s.agent_status === 'online') return '<span class="tag err">离线</span> <span class="hint" style="margin-left:4px">最后在线 ' + seen + '</span>';
@@ -290,7 +290,7 @@ async function loadAll() {
     refreshTemplates(),
     refreshAlerts(),
     refreshAudit(),
-    state.view === 'traffic' ? loadDailyStatsQuiet(30) : Promise.resolve(),
+    state.view === 'traffic' ? loadDailyStatsQuiet(state.trafficDays) : Promise.resolve(),
   ]);
 }
 
@@ -299,7 +299,18 @@ function render() {
   const v = state.view;
   if (v === 'overview') root.innerHTML = viewOverview();
   else if (v === 'groups') root.innerHTML = viewGroups();
-  else if (v === 'servers') root.innerHTML = viewServers();
+  else if (v === 'servers') {
+    const ids=visibleIds();
+    const visible=new Set(ids);
+    for (const id of state.selected) if (!visible.has(id)) state.selected.delete(id);
+    root.innerHTML = viewServers();
+    const all=root.querySelector('thead input[type=checkbox]');
+    if (all) {
+      all.disabled=!ids.length;
+      all.checked=ids.length>0 && ids.length===state.selected.size;
+      all.indeterminate=state.selected.size>0 && !all.checked;
+    }
+  }
   else if (v === 'logs') root.innerHTML = viewLogs();
   else if (v === 'templates') root.innerHTML = viewTemplates();
   else if (v === 'traffic') root.innerHTML = viewTraffic();
@@ -380,9 +391,15 @@ window.toggleGroup = function (id) {
   saveGroupOpen(o);
   render();
 };
+function visibleIds() {
+  const groups=new Set(state.groups.map(g=>g.id));
+  const opened=loadGroupOpen();
+  return state.servers.filter(s=>opened[groups.has(s.group_id)?s.group_id:'__orphan__']!==false).map(s=>s.id);
+}
 window.toggleAllGroups = function (collapse) {
   const o = {};
-  state.groups.forEach(g => { if (!collapse) o[g.id] = true; });
+  state.groups.forEach(g => { o[g.id] = !collapse; });
+  o.__orphan__ = !collapse;
   saveGroupOpen(o);
   render();
 };
@@ -433,13 +450,19 @@ function serverRowHtml(s) {
 }
 
 /** 分组汇总统计 */
+function liveHealth(s) {
+  if (!s) return false;
+  if (s.management_mode==='ssh') return true;
+  return (s.online ?? (s.agent_status==='online')) && (!s.last_seen || Date.now()-Date.parse(s.last_seen)<=Number(s.offline_after_ms || 180000));
+}
 function groupSummary(ss) {
   let inB = 0, outB = 0, bIn = 0, bOut = 0, online = 0, up = 0, down = 0, total = 0;
   ss.forEach(s => {
     const st = s.stats || {};
     inB += Number(st.in_bytes || 0); outB += Number(st.out_bytes || 0);
     bIn += Number(st.backend_in_bytes || 0); bOut += Number(st.backend_out_bytes || 0);
-    if (s.online !== undefined ? !!s.online : s.agent_status === 'online') online++;
+    if (!liveHealth(s)) return;
+    online++;
     up += Number(st.srv_up || 0); down += Number(st.srv_down || 0); total += Number(st.srv_total || 0);
   });
   return { inB, outB, bIn, bOut, online, up, down, total, count: ss.length };
@@ -460,7 +483,7 @@ function viewServers() {
   if (orphan.length) groups.push({ g: { id: '__orphan__', name: '未分组' }, ss: orphan });
 
   const head = `<table>
-    <thead><tr><th style="width:34px"><input type="checkbox" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="haproxy 443 frontend 的累计流量（bin/bout）">443 总流量</th><th title="转发到后端 server 的累计流量（bin/bout）">转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
+    <thead><tr><th style="width:34px"><input type="checkbox" aria-label="全选当前可见服务器" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="haproxy 443 frontend 的累计流量（bin/bout）">443 总流量</th><th title="转发到后端 server 的累计流量（bin/bout）">转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
 
   const bodies = groups.map(({ g, ss }) => {
     const open = isGroupOpen(g.id);
@@ -499,7 +522,7 @@ function viewServers() {
   <div class="row" style="margin-bottom:14px">
     <button class="btn primary" onclick="editServer()">添加服务器</button>
     <button class="btn" onclick="toggleAllGroups(false)">全部展开</button>
-    <button class="btn" onclick="toggleSelAll()">全选/取消全选</button>
+    <button class="btn" onclick="toggleSelAll()">全选/取消当前可见</button>
     <button class="btn" onclick="toggleAllGroups(true)">全部收起</button>
     <span class="hint">共 ${state.servers.length} 台服务器 / ${groups.length} 个分组，点击分组行可展开收起</span>
   </div>
@@ -1628,11 +1651,11 @@ window.showTraffic = async function (id) {
 
   // 每日流量（按天聚合的日增量）
   const daily = (d.daily || []).map(x => `<tr>
-    <td class="mono">${esc(x.date)}</td>
-    <td class="mono">${fmtBytes(x.in_bytes)}</td>
-    <td class="mono">${fmtBytes(x.out_bytes)}</td>
-    <td class="mono">${fmtBytes(x.be_in_bytes)}</td>
-    <td class="mono">${fmtBytes(x.be_out_bytes)}</td>
+    <td class="mono">${esc(x.date)}${coverageTag(x)}</td>
+    <td class="mono">${x.coverage===0?'—':fmtBytes(x.in_bytes)}</td>
+    <td class="mono">${x.coverage===0?'—':fmtBytes(x.out_bytes)}</td>
+    <td class="mono">${x.coverage===0?'—':fmtBytes(x.be_in_bytes)}</td>
+    <td class="mono">${x.coverage===0?'—':fmtBytes(x.be_out_bytes)}</td>
     <td class="mono">${Number(x.srv_up || 0)}/${Number(x.srv_total || 0)}</td>
   </tr>`).join('');
 
@@ -1646,7 +1669,7 @@ window.showTraffic = async function (id) {
       <div class="card"><div class="lbl">转发后端(入)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_in_bytes)}</div></div>
       <div class="card"><div class="lbl">转发后端(出)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_out_bytes)}</div></div>
       <div class="card"><div class="lbl">当前连接</div><div class="num" style="font-size:17px">${Number((cur && cur.current_sessions) || 0)}</div></div>
-      <div class="card"><div class="lbl">后端健康</div><div class="num" style="font-size:17px">${healthTag(cur)}</div></div>
+      <div class="card"><div class="lbl">后端健康</div><div class="num" style="font-size:17px">${liveHealth(state.servers.find(s=>s.id===id)) ? healthTag(cur) : '离线 · 历史数据'}</div></div>
       <div class="card"><div class="lbl">统计天数</div><div class="num" style="font-size:17px">${(d.daily || []).length}</div></div>
       <div class="card"><div class="lbl">累计日入站</div><div class="num" style="font-size:17px">${fmtBytes(totalIn)}</div></div>
       <div class="card"><div class="lbl">累计日转发后端</div><div class="num" style="font-size:17px">${fmtBytes(totalBe)}</div></div>
@@ -1716,7 +1739,7 @@ document.querySelectorAll('.tab').forEach(t => {
     state.view = t.dataset.view;
     localStorage.setItem('hp.view', t.dataset.view);
     // 首次进入某些页时按需拉取附加数据
-    if (state.view === 'traffic') { await loadDailyStatsQuiet(30); }
+    if (state.view === 'traffic') { await loadDailyStatsQuiet(state.trafficDays); }
     if (state.view === 'templates' && !(state.templates || []).length) { await refreshTemplates().catch(() => {}); }
     if (state.view === 'alerts' && !(state.alerts || []).length) { await refreshAlerts().catch(() => {}); }
     if (state.view === 'audit' && !(state.audit || []).length) { await refreshAudit().catch(() => {}); }
@@ -1739,15 +1762,16 @@ $('#btn-sync-all-dry').onclick = async () => {
   toast('正在计算全部差异…');
   try {
     const r = await apiPost('/api/sync-all', { dryRun: true });
-    const rows = r.results.map(x => ({
-      s: x.server,
-      ch: (x.diff?.added || []).length + (x.diff?.removed || []).length,
-      add: (x.diff?.added || []).length, del: (x.diff?.removed || []).length,
-    }));
-    openModal('全量差异预览（未写入）', `<table><thead><tr><th>服务器</th><th>新增行</th><th>删除行</th><th>状态</th></tr></thead><tbody>
-      ${rows.map(x => `<tr><td>${esc(x.s)}</td><td>${x.add}</td><td>${x.del}</td>
-      <td>${x.ch ? '<span class="tag warn">有差异</span>' : '<span class="tag ok">一致</span>'}</td></tr>`).join('')}
-      </tbody></table>`, `<button class="btn" data-close>关闭</button>`);
+    const rows = r.results.map(x => {
+      const name=esc(x.server || '');
+      if (x.ok!==true || !Array.isArray(x.diff?.added) || !Array.isArray(x.diff?.removed)) {
+        return `<tr><td>${name}</td><td>—</td><td>—</td><td><span class="tag err">读取失败</span> ${esc(x.error || '未返回差异')}</td></tr>`;
+      }
+      const add=x.diff.lines_added ?? x.diff.added.length, del=x.diff.lines_removed ?? x.diff.removed.length;
+      const changed=x.identical===false || add || del;
+      return `<tr><td>${name}</td><td>${add}</td><td>${del}</td><td>${changed ? '<span class="tag warn">有差异</span>' : '<span class="tag ok">一致</span>'}</td></tr>`;
+    });
+    openModal('全量差异预览（未写入）', `<table><thead><tr><th>服务器</th><th>新增行</th><th>删除行</th><th>状态</th></tr></thead><tbody>${rows.join('')}</tbody></table>`, `<button class="btn" data-close>关闭</button>`);
     await loadAll(); render();
   } catch (e) { toast(e.message, 'err'); }
 };

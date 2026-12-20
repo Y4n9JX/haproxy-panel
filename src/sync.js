@@ -134,13 +134,19 @@ function previewConfig(serverId) {
 /**
  * 通过探针读取 agent 上报的当前配置（agent 回传 haproxy.cfg 全文）。
  */
-async function probeReadConfig(server, timeoutMs) {
+async function probeReadConfig(server, timeoutMs, allowNew=false) {
+  if (!probe.isProbeOnline(server)) throw new Error('探针离线，无法读取配置');
   const task = probe.createTask(server.id, 'read_config', { config_path: server.config_path });
   const done = await probe.waitTask(task.id, timeoutMs);
   if (!done || done.status !== 'ok') {
     throw new Error(done && done.error ? done.error : '探针未响应读取配置请求（可能离线）');
   }
-  return done.result || {};
+  const rr=done.result || {};
+  if (rr.read_ok===false || rr.read_error || typeof rr.content!=='string' || (!rr.content && rr.read_ok!==true)) {
+    if (allowNew && rr.read_ok===false && /ENOENT/.test(rr.read_error || '')) return {content:'',missing:true};
+    throw new Error(rr.read_error || '远端未返回有效配置');
+  }
+  return rr;
 }
 
 /**
@@ -296,15 +302,8 @@ async function probeCheckRemote(serverId, opts = {}) {
   const rendered = renderConfig(group, server);
   const local = rendered.content;
 
-  // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）。
-  // 默认不在「差异」这类只读操作里触发安装，避免只读操作产生副作用。
-  let ensureMsg = '';
-  if (opts.ensureHaproxy === true) {
-    ensureMsg = await probeEnsureHaproxy(server, { groupName: group?.name });
-  }
-
   const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
-  const remote = typeof rr.content === 'string' ? rr.content : (server.last_config || '');
+  const remote = rr.content;
   const diff = diffSummary(remote || '', local);
   return {
     remoteContent: remote,
@@ -328,12 +327,12 @@ async function probeSyncServer(server, group, opts = {}) {
   // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）。
   // 与 SSH 模式保持一致：默认开启，ensureHaproxy===false 时跳过。
   let ensureMsg = '';
-  if (opts.ensureHaproxy !== false) {
+  if (!dryRun && opts.ensureHaproxy !== false) {
     ensureMsg = await probeEnsureHaproxy(server, { groupName: group?.name });
   }
 
-  const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
-  const remote = typeof rr.content === 'string' ? rr.content : (server.last_config || '');
+  const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000), !dryRun);
+  const remote = rr.content;
   const diff = diffSummary(remote || '', local);
 
   if (dryRun) {
@@ -343,7 +342,7 @@ async function probeSyncServer(server, group, opts = {}) {
       message: `预览：新增 ${diff.added.length} 行 / 删除 ${diff.removed.length} 行`,
       changes: diff,
     });
-    return { ok: true, dryRun: true, diff, localContent: local, remoteContent: remote, mode: 'probe' };
+    return { ok: true, dryRun: true, identical: normalize(remote)===normalize(local), diff, localContent: local, remoteContent: remote, mode: 'probe' };
   }
 
   if (opts.skipUnchanged && normalize(remote || '') === normalize(local)) {
@@ -354,6 +353,7 @@ async function probeSyncServer(server, group, opts = {}) {
     return { ok: true, skipped: true, diff, mode: 'probe' };
   }
 
+  versions.saveVersion(server.id,remote,{source:'before-sync',message:'同步前的远端配置'});
   const task = probe.createTask(server.id, 'apply_config', {
     content: local,
     config_path: server.config_path,
@@ -409,7 +409,9 @@ async function checkRemote(serverId, opts = {}) {
   if (modeOf(server) === 'probe') return probeCheckRemote(serverId, opts);
   const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(server.group_id);
   const rendered = renderConfig(group, server);
-  const remote = await ssh.sshReadFile(server, server.config_path);
+  const read = await ssh.sshReadFileResult(server, server.config_path);
+  if (!read.ok) throw new Error(read.error || '读取配置失败');
+  const remote = read.content;
   const local = rendered.content;
   const check = await ssh.sshCheckConfig(server, server.config_path);
   const diff = diffSummary(remote || '', local);
@@ -435,7 +437,7 @@ async function syncServer(serverId, opts = {}) {
 
   // 同步前确保目标机已安装 haproxy（没有则安装发行版最新版）
   let ensureMsg = '';
-  if (opts.ensureHaproxy !== false) {
+  if (!dryRun && opts.ensureHaproxy !== false) {
     const chk = await ssh.sshExec(server, 'command -v haproxy >/dev/null 2>&1 && echo YES || echo NO');
     const has = /YES/.test(chk.stdout || '');
     if (!has) {
@@ -452,7 +454,9 @@ async function syncServer(serverId, opts = {}) {
     });
   }
 
-  const remote = await ssh.sshReadFile(server, server.config_path);
+  const read = await ssh.sshReadFileResult(server, server.config_path);
+  if (!read.ok && (dryRun || read.kind!=='not_found')) throw new Error(read.error || '读取配置失败');
+  const remote = read.ok ? read.content : null;
   const diff = diffSummary(remote || '', local);
 
   if (dryRun) {
@@ -462,7 +466,7 @@ async function syncServer(serverId, opts = {}) {
       message: `预览：新增 ${diff.added.length} 行 / 删除 ${diff.removed.length} 行`,
       changes: diff,
     });
-    return { ok: true, dryRun: true, diff, localContent: local, remoteContent: remote };
+    return { ok: true, dryRun: true, identical: normalize(remote)===normalize(local), diff, localContent: local, remoteContent: remote };
   }
 
   if (opts.skipUnchanged && normalize(remote || '') === normalize(local)) {
@@ -473,6 +477,7 @@ async function syncServer(serverId, opts = {}) {
     return { ok: true, skipped: true, diff };
   }
 
+  versions.saveVersion(server.id,remote,{source:'before-sync',message:'同步前的远端配置'});
   // 1. 备份
   const backupPath = `${server.config_path}.bak.${Date.now()}`;
   let backupOk = false;
@@ -565,8 +570,8 @@ async function syncAll(opts = {}) {
     }
   }
   logSync({
-    action: 'sync-all', status: results.every(r => r.ok) ? 'ok' : 'partial',
-    message: `全量同步 ${results.length} 台：成功 ${results.filter(r => r.ok).length}，失败 ${results.filter(r => !r.ok).length}`,
+    action: opts.dryRun ? 'preview-all' : 'sync-all', status: results.every(r => r.ok) ? 'ok' : 'partial',
+    message: `${opts.dryRun ? '全量预览' : '全量同步'} ${results.length} 台：成功 ${results.filter(r => r.ok).length}，失败 ${results.filter(r => !r.ok).length}`,
   });
   return { total: results.length, results };
 }

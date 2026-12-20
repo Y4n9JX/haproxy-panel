@@ -5,6 +5,9 @@ REAL_APP="/opt/haproxy control"
 if [ ! -e "$APP" ]; then ln -sfn "$REAL_APP" "$APP"; fi
 ENV=/etc/haproxy-panel.env
 
+if ! id hapanel >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir "$APP/data" --no-create-home --shell /usr/sbin/nologin hapanel
+fi
 echo "=== 1/7 systemd unit ==="
 cat > /etc/systemd/system/haproxy-panel.service <<'EOF'
 [Unit]
@@ -14,7 +17,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+User=hapanel
+Group=hapanel
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
 WorkingDirectory=/opt/haproxy-control
 EnvironmentFile=/etc/haproxy-panel.env
 ExecStart=/usr/bin/node "/opt/haproxy-control/src/server.js"
@@ -77,6 +84,13 @@ cd "$APP"
 ADMIN_USER="${PANEL_ADMIN_USER:-admin}" ADMIN_PASSWORD="${PANEL_ADMIN_PASSWORD}" \
 SEED_SSH_PASSWORD="${SEED_SSH_PASSWORD:-}" node "$APP/src/seed.js"
 
+find "$REAL_APP" -path "$REAL_APP/data" -prune -o -type d -exec chmod go-w {} +
+find "$REAL_APP" -path "$REAL_APP/data" -prune -o -type f -exec chmod go-w {} +
+chown root:hapanel "$REAL_APP"
+chmod 750 "$REAL_APP"
+chown -R hapanel:hapanel "$REAL_APP/data"
+chmod 700 "$REAL_APP/data"
+find "$REAL_APP/data" -type f -exec chmod 600 {} +
 echo "=== 6/7 start ==="
 systemctl daemon-reload
 systemctl enable haproxy-panel >/dev/null 2>&1 || true

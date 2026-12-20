@@ -195,6 +195,7 @@ function register({ install_token, group_token, probe_key, hostname, platform, a
   if (content.trim()) {
     db.prepare('UPDATE servers SET last_config = ?, last_config_at = ?, updated_at = ? WHERE id = ?')
       .run(content, now(), now(), server.id);
+    require('./versions').saveVersion(server.id,content,{source:'register',message:'探针注册时读取的配置'});
     configStored = true;
   }
 
@@ -384,29 +385,39 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remot
 }
 
 function saveStats(serverId, stats) {
-  if (!stats || typeof stats !== 'object') return null;
+  if (!stats || typeof stats !== 'object' || stats.ok===false) return null;
   stats = normalizeStats(stats);
+  const daily = require('./daily');
+  if (daily.missing({srv_total:num(stats.srv_total),in_bytes:num(stats.in_bytes),out_bytes:num(stats.out_bytes),
+    be_in_bytes:num(stats.backend_in_bytes),be_out_bytes:num(stats.backend_out_bytes),sessions:num(stats.sessions)})) return null;
   const srv = db.prepare('SELECT id, group_id FROM servers WHERE id = ?').get(serverId);
   if (!srv) return null;
   const ts = now();
-  db.prepare('UPDATE servers SET stats_json = ?, stats_at = ? WHERE id = ?').run(JSON.stringify(stats), ts, serverId);
-  const inb = num(stats.in_bytes);
-  const outb = num(stats.out_bytes);
-  const beIn = num(stats.backend_in_bytes);
-  const beOut = num(stats.backend_out_bytes);
-  const sessions = num(stats.sessions);
-  const cur = num(stats.current_sessions);
-  const up = num(stats.srv_up);
-  const down = num(stats.srv_down);
-  const total = num(stats.srv_total);
-  db.prepare('INSERT INTO server_stats (server_id, group_id, ts, in_bytes, out_bytes, be_in_bytes, be_out_bytes, sessions, current_sess, srv_up, srv_down, srv_total) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run(serverId, srv.group_id, ts, inb, outb, beIn, beOut, sessions, cur, up, down, total);
-  // 后端健康去抖：连续 N 个周期异常才判定异常，避免瞬时抖动误报
-  try { scheduler.updateHealth(serverId, up, down, total); } catch (e) { /* 忽略 */ }
-  // 按天汇总（长期保留，供"每日流量"趋势使用）
-  try { updateDailyStats(serverId, srv.group_id, ts, inb, outb, beIn, beOut, sessions, up, down, total); } catch (e) { /* 忽略 */ }
-  db.prepare('DELETE FROM server_stats WHERE server_id = ? AND id NOT IN (SELECT id FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000)').run(serverId, serverId);
-  return { ts, in_bytes: inb, out_bytes: outb, backend_in_bytes: beIn, backend_out_bytes: beOut };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const prev=db.prepare(`SELECT * FROM server_stats WHERE server_id=? AND
+      (srv_total>0 OR in_bytes>0 OR out_bytes>0 OR be_in_bytes>0 OR be_out_bytes>0 OR sessions>0)
+      ORDER BY id DESC LIMIT 1`).get(serverId);
+    db.prepare('UPDATE servers SET stats_json = ?, stats_at = ? WHERE id = ?').run(JSON.stringify(stats), ts, serverId);
+    const inb = num(stats.in_bytes);
+    const outb = num(stats.out_bytes);
+    const beIn = num(stats.backend_in_bytes);
+    const beOut = num(stats.backend_out_bytes);
+    const sessions = num(stats.sessions);
+    const cur = num(stats.current_sessions);
+    const up = num(stats.srv_up);
+    const down = num(stats.srv_down);
+    const total = num(stats.srv_total);
+    const inserted = db.prepare('INSERT INTO server_stats (server_id, group_id, ts, in_bytes, out_bytes, be_in_bytes, be_out_bytes, sessions, current_sess, srv_up, srv_down, srv_total) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(serverId, srv.group_id, ts, inb, outb, beIn, beOut, sessions, cur, up, down, total);
+    // 后端健康去抖：连续 N 个周期异常才判定异常，避免瞬时抖动误报
+    try { scheduler.updateHealth(serverId, up, down, total); } catch (e) { /* 忽略 */ }
+    const row=db.prepare('SELECT * FROM server_stats WHERE id=?').get(inserted.lastInsertRowid);
+    daily.record(db,row,prev);
+    db.prepare('DELETE FROM server_stats WHERE server_id = ? AND id NOT IN (SELECT id FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000)').run(serverId, serverId);
+    db.exec('COMMIT');
+  } catch(e) { db.exec('ROLLBACK'); throw e; }
+  return { ts, in_bytes:num(stats.in_bytes), out_bytes:num(stats.out_bytes), backend_in_bytes:num(stats.backend_in_bytes), backend_out_bytes:num(stats.backend_out_bytes) };
 }
 
 function num(v) {
@@ -414,107 +425,15 @@ function num(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
-/**
- * 按天汇总流量，写入 daily_stats。
- *
- * server_stats 里存的是 haproxy 累计计数，所以当天流量 = 当天最新值 − 当天基准值。
- * 基准值取当天零点之前的最后一条快照；没有则从 0 开始。
- * haproxy 重启导致计数归零时差分为负，钳制为 0。
- */
-function updateDailyStats(serverId, groupId, ts, inb, outb, beIn, beOut, sessions, up, down, total) {
-  const day = localDate(ts);
-  if (!day) return;
-  const prev = db.prepare('SELECT * FROM daily_stats WHERE server_id = ? AND day = ?').get(serverId, day);
-  if (!prev) {
-    // 当天第一条：找当天零点之前的最后一条快照作为基准
-    const before = db.prepare('SELECT * FROM server_stats WHERE server_id = ? AND ts < ? ORDER BY id DESC LIMIT 1').get(serverId, day + 'T00:00:00.000Z');
-    const base = before || { in_bytes: 0, out_bytes: 0, be_in_bytes: 0, be_out_bytes: 0, sessions: 0 };
-    const diff = (a, b) => Math.max(0, Number(a || 0) - Number(b || 0));
-    db.prepare(`INSERT INTO daily_stats (server_id,day,group_id,in_bytes,out_bytes,be_in_bytes,be_out_bytes,sessions,srv_up,srv_down,srv_total,samples,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?)
-                ON CONFLICT(server_id,day) DO UPDATE SET
-                  in_bytes=excluded.in_bytes, out_bytes=excluded.out_bytes,
-                  be_in_bytes=excluded.be_in_bytes, be_out_bytes=excluded.be_out_bytes,
-                  sessions=excluded.sessions, srv_up=excluded.srv_up, srv_down=excluded.srv_down,
-                  srv_total=excluded.srv_total, samples=daily_stats.samples+1, updated_at=excluded.updated_at`)
-      .run(serverId, day, groupId || '',
-        diff(inb, base.in_bytes), diff(outb, base.out_bytes),
-        diff(beIn, base.be_in_bytes), diff(beOut, base.be_out_bytes),
-        diff(sessions, base.sessions),
-        up, down, total, now());
-  } else {
-    // 当天已有记录：累计当日新增量
-    db.prepare(`UPDATE daily_stats SET in_bytes = in_bytes + ?, out_bytes = out_bytes + ?,
-                  be_in_bytes = be_in_bytes + ?, be_out_bytes = be_out_bytes + ?, sessions = sessions + ?,
-                  srv_up = ?, srv_down = ?, srv_total = ?, samples = samples + 1, updated_at = ?
-                  WHERE server_id = ? AND day = ?`)
-      .run(Math.max(0, inb - Number(prev.in_bytes || 0)), Math.max(0, outb - Number(prev.out_bytes || 0)),
-        Math.max(0, beIn - Number(prev.be_in_bytes || 0)), Math.max(0, beOut - Number(prev.be_out_bytes || 0)),
-        Math.max(0, sessions - Number(prev.sessions || 0)),
-        up, down, total, now(), serverId, day);
-  }
-}
-
-/** 时区偏移（分钟），用于按天聚合 */
-const TZ_OFFSET_MIN = 8 * 60;
-
-/** 把 ISO 时间戳转换成本地日期字符串（YYYY-MM-DD） */
-function localDate(ts) {
-  const d = new Date(String(ts || ''));
-  if (isNaN(d.getTime())) return '';
-  return new Date(d.getTime() + TZ_OFFSET_MIN * 60000).toISOString().slice(0, 10);
-}
-
-/**
- * 按天聚合流量。
- *
- * server_stats 存的是 haproxy 的累计计数，所以每日流量 = 当天最后一条 − 基准值，
- * 基准值取「当天零点之前最近一条快照」；没有则视为从 0 开始。
- * 若 haproxy 中途重启导致计数归零，差分会出现负值，这里钳制为 0。
- */
-function aggregateDaily(rows) {
-  const byDay = new Map();
-  for (const r of rows) {
-    const day = localDate(r.ts);
-    if (!day) continue;
-    if (!byDay.has(day)) byDay.set(day, []);
-    byDay.get(day).push(r);
-  }
-  const days = Array.from(byDay.keys()).sort();
-  const out = [];
-  let prevLast = null;
-  for (const day of days) {
-    const list = byDay.get(day);
-    const first = list[0];
-    const last = list[list.length - 1];
-    const base = prevLast || { in_bytes: 0, out_bytes: 0, be_in_bytes: 0, be_out_bytes: 0 };
-    const diff = (a, b) => Math.max(0, Number(a || 0) - Number(b || 0));
-    out.push({
-      date: day,
-      in_bytes: diff(last.in_bytes, base.in_bytes),
-      out_bytes: diff(last.out_bytes, base.out_bytes),
-      be_in_bytes: diff(last.be_in_bytes, base.be_in_bytes),
-      be_out_bytes: diff(last.be_out_bytes, base.be_out_bytes),
-      sessions: diff(last.sessions, base.sessions),
-      srv_up: Number(last.srv_up || 0),
-      srv_down: Number(last.srv_down || 0),
-      srv_total: Number(last.srv_total || 0),
-      samples: list.length,
-    });
-    prevLast = last;
-  }
-  return out.reverse();
-}
-
 function getStats(serverId, limit) {
   const s = db.prepare('SELECT stats_json, stats_at FROM servers WHERE id = ?').get(serverId);
-  // 全部历史（最多 2000 条 ≈ 33 天，用于按天聚合）
+  // 全部历史（最多 2000 条，用于近期曲线）
   const all = db.prepare('SELECT ts,in_bytes,out_bytes,be_in_bytes,be_out_bytes,sessions,current_sess,srv_up,srv_down,srv_total FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000')
     .all(serverId);
   const asc = all.slice().reverse();
   const lim = Math.min(Number(limit) || 120, 2000);
   const history = asc.slice(Math.max(0, asc.length - lim));
-  const daily = aggregateDaily(asc);
+  const daily = db.prepare('SELECT *,day AS date FROM daily_stats WHERE server_id=? ORDER BY day DESC LIMIT 365').all(serverId);
   return {
     current: parseJson(s && s.stats_json, null),
     current_at: (s && s.stats_at) || null,

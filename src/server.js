@@ -214,7 +214,7 @@ route('POST', '/api/probe/poll', async (req, res) => {
   const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version, clientIp(req));
   // 探针顺带上报流量统计（60 秒心跳一次）
   if (b.stats && typeof b.stats === 'object') {
-    try { probe.saveStats(server.id, b.stats); } catch (e) { /* 统计失败不影响轮询 */ }
+    try { probe.saveStats(server.id, b.stats); } catch (e) { console.error('[stats]',e.message); }
   }
   json(res, 200, { ok: true, server_id: server.id, tasks });
 });
@@ -716,9 +716,10 @@ route('GET', '/api/stats/traffic', (req, res, p, url) => {
   let rows = db.prepare('SELECT * FROM servers').all();
   if (gid) rows = rows.filter(r => r.group_id === gid);
   const items = rows.map(r => {
+    const online = r.management_mode === 'ssh' || probe.isProbeOnline(r);
     const st = parseJson(r.stats_json, null);
     return {
-      server_id: r.id, server_name: r.name, group_id: r.group_id, stats_at: r.stats_at,
+      online, server_id: r.id, server_name: r.name, group_id: r.group_id, stats_at: r.stats_at,
       in_bytes: st ? Number(st.in_bytes || 0) : 0,
       out_bytes: st ? Number(st.out_bytes || 0) : 0,
       backend_in_bytes: st ? Number(st.backend_in_bytes || 0) : 0,
@@ -734,7 +735,7 @@ route('GET', '/api/stats/traffic', (req, res, p, url) => {
     a.in_bytes += x.in_bytes; a.out_bytes += x.out_bytes;
     a.backend_in_bytes += x.backend_in_bytes; a.backend_out_bytes += x.backend_out_bytes;
     a.sessions += x.sessions; a.current_sessions += x.current_sessions;
-    a.srv_up += x.srv_up; a.srv_down += x.srv_down; a.srv_total += x.srv_total;
+    if (x.online) { a.srv_up += x.srv_up; a.srv_down += x.srv_down; a.srv_total += x.srv_total; }
     return a;
   }, { in_bytes: 0, out_bytes: 0, backend_in_bytes: 0, backend_out_bytes: 0, sessions: 0, current_sessions: 0, srv_up: 0, srv_down: 0, srv_total: 0 });
   json(res, 200, { group_id: gid || '', total: sum, items });
@@ -953,7 +954,7 @@ route('GET', '/api/servers/:id/remote-config', async (req, res, p) => {
   if (sync.modeOf(s) === 'probe') {
     try {
       const rr = await sync.probeReadConfig(s, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000));
-      json(res, 200, { content: rr.content || s.last_config || '', mode: 'probe', syntax_ok: rr.syntax_ok !== false, syntax_output: rr.syntax_output || '' });
+      json(res, 200, { content: rr.content, mode: 'probe', syntax_ok: rr.syntax_ok !== false, syntax_output: rr.syntax_output || '' });
     } catch (e) {
       json(res, 200, { content: s.last_config || '', mode: 'probe', stale: true, error: String(e.message) });
     }
@@ -1091,7 +1092,8 @@ route('GET', '/api/servers/:id/versions/:vid/diff', (req, res, p) => {
   const v = versions.getVersion(p.vid);
   if (!v) return json(res, 404, { error: 'not found' });
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
-  const current = s ? (s.last_config || '') : '';
+  if (!s || !s.last_config) return json(res,409,{error:'尚未采集配置，无法比较'});
+  const current = s.last_config;
   const diff = sync.diffSummary(current, v.content || '');
   json(res, 200, { version: { id: v.id, created_at: v.created_at, source: v.source, message: v.message, size: (v.content || '').length }, diff });
 });
@@ -1104,7 +1106,8 @@ route('POST', '/api/servers/:id/versions/:vid/rollback', async (req, res, p) => 
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
   if (!s) return json(res, 404, { error: 'server not found' });
   try {
-    // 把历史版本写回该服务器的"期望配置"（分组模板的渲染结果）
+    const before = await sync.probeReadConfig(s,Number(process.env.PROBE_READ_TIMEOUT_MS || 20000),true);
+    versions.saveVersion(s.id,before.content,{source:'before-rollback',message:'回滚前的远端配置'});
     // 探针模式下最安全的做法是走 apply_config 任务：写远端 + 校验 + reload
     const task = probe.createTask(s.id, 'apply_config', {
       content: v.content,
@@ -1322,27 +1325,14 @@ route('GET', '/api/servers/:id/health', (req, res, p) => {
 // ============================================================
 route('GET', '/api/daily-stats', (req, res, p, url) => {
   const gid = String(url.searchParams.get('group_id') || '');
-  const days = Math.min(Number(url.searchParams.get('days') || 30), 365);
-  let sql = 'SELECT * FROM daily_stats WHERE 1=1';
-  const args = [];
-  if (gid) { sql += ' AND group_id = ?'; args.push(gid); }
-  sql += ' ORDER BY day DESC LIMIT ?';
-  args.push(days * 200);
-  const rows = db.prepare(sql).all(...args);
-  // 汇总每个日期
-  const byDay = new Map();
-  for (const r of rows) {
-    if (!byDay.has(r.day)) byDay.set(r.day, { day: r.day, in_bytes: 0, out_bytes: 0, be_in_bytes: 0, be_out_bytes: 0, sessions: 0, servers: 0, srv_down: 0 });
-    const a = byDay.get(r.day);
-    a.in_bytes += Number(r.in_bytes || 0);
-    a.out_bytes += Number(r.out_bytes || 0);
-    a.be_in_bytes += Number(r.be_in_bytes || 0);
-    a.be_out_bytes += Number(r.be_out_bytes || 0);
-    a.sessions += Number(r.sessions || 0);
-    a.servers++;
-    a.srv_down += Number(r.srv_down || 0);
-  }
-  json(res, 200, Array.from(byDay.values()).sort((a, b) => a.day < b.day ? 1 : -1).slice(0, days));
+  const days = Math.min(365,Math.max(1,Math.floor(Number(url.searchParams.get('days')) || 30)));
+  const start = require('./daily').dayOf(new Date(Date.now()-(days-1)*86400000).toISOString());
+  const rows=db.prepare(`SELECT day,sum(in_bytes) in_bytes,sum(out_bytes) out_bytes,
+    sum(be_in_bytes) be_in_bytes,sum(be_out_bytes) be_out_bytes,sum(sessions) sessions,
+    count(*) servers,sum(srv_down) srv_down,
+    CASE WHEN max(coverage)=0 THEN 0 WHEN min(coverage)<2 THEN 1 ELSE 2 END coverage
+    FROM daily_stats WHERE day>=? AND (?='' OR group_id=?) GROUP BY day ORDER BY day DESC`).all(start,gid,gid);
+  json(res,200,rows);
 });
 
 // ---- logs ----

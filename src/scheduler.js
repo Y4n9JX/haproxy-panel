@@ -216,6 +216,7 @@ function checkBackendAlerts() {
   const servers = db.prepare('SELECT * FROM servers WHERE enabled = 1').all();
   let raised = 0;
   for (const s of servers) {
+    if (s.management_mode !== 'ssh' && !isProbeOnline(s)) continue;
     const h = getHealth(s.id);
     if (!h.debounced_down) continue;
     const st = parseJson(s.stats_json, null);
