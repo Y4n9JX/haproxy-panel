@@ -172,9 +172,11 @@ if [ "$HAPROXY_INSTALLED" -eq 0 ]; then
     [ -z "$HAP_CMD_CRED" ] && [ -n "$GROUP_TOKEN" ] && HAP_CMD_CRED="--group-token $GROUP_TOKEN"
     [ -z "$HAP_CMD_CRED" ] && [ -n "$INSTALL_TOKEN" ] && HAP_CMD_CRED="--token $INSTALL_TOKEN"
     [ -z "$HAP_CMD_CRED" ] && HAP_CMD_CRED="<在面板点【安装命令】重新获取>"
-    echo "[install] 跳过 haproxy 安装。你有两种方式补装：" >&2
-    echo "        1) 在面板「服务器」页点该机的【HAProxy】按钮 -> 【安装 haproxy】（推荐，无需重装 agent）" >&2
-    echo "        2) 在本机执行以下命令（会同时把 agent 升到最新版）：" >&2
+    echo "[install] 跳过 haproxy 安装。你可以这样补装：" >&2
+    echo "        1) 推荐：在面板「服务器」页点该机的【HAProxy】按钮 -> 【安装 haproxy】" >&2
+    echo "           —— 走面板任务通道，不用重装 agent、也不用在本机留任何凭据。" >&2
+    echo "        2) 或者在本机重跑安装脚本：会先装 haproxy，然后【重新安装一遍 agent】" >&2
+    echo "           （覆盖现有 unit 与 state，仅在你确实要重装 agent 时使用；只想补 haproxy 请用方法 1）" >&2
     echo "           curl -fsSL $SELF_URL | bash -s -- --install-haproxy --panel $PANEL_URL $HAP_CMD_CRED" >&2
   fi
 fi
