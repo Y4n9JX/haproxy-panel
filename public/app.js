@@ -429,7 +429,7 @@ function flowCell(s,backend=false) {
   if (!d) return muted(s.stats?.destinations?.status==='ok'?'等待第二次采样':'尚未采集 IPv4 / IPv6');
   const stale=!s.online||s.stats?.destinations?.status!=='ok';
   const total=entranceFlow([d]);
-  const line=f=>`<div class="hint">IPv${f}　↑ ${flowValue(d['v'+f])}　↓ ${flowValue(d['v'+f+'_down'])}</div>`;
+  const line=f=>`<div class="hint">IPv${f}　${flowValue(entranceFlow([d],'v'+f).bytes)}</div>`;
   return `<div><b>${flowValue(total.bytes)}</b> ${muted(stale?'上次采样':d.partial?'部分采样':'')}</div>
     ${line(4)}${line(6)}${flowHistory(total)}`;
 }
