@@ -45,14 +45,56 @@ function record(db, server, data, ts) {
     VALUES(?,?,?,?,?,?,?) ON CONFLICT(server_id,day,ip) DO UPDATE SET
     in_bytes=in_bytes+excluded.in_bytes,out_bytes=out_bytes+excluded.out_bytes,updated_at=excluded.updated_at`);
   const seen = new Set();
+  const bytes={4:0,6:0};
   for (const row of data.rows) {
     if (!row || !isIP(row.ip) || seen.has(row.ip) ||
         ![row.in_bytes,row.out_bytes].every(v=>Number.isSafeInteger(v) && v>=0)) continue;
     seen.add(row.ip);
     const last = before.get(row.ip);
     const diff = key => !hasBaseline ? 0 : last && row[key]>=last[key] ? row[key]-last[key] : row[key];
+    bytes[isIP(row.ip)]+=diff('in_bytes');
     insert.run(server.id,dayOf(ts),row.ip,isIP(row.ip),diff('in_bytes'),diff('out_bytes'),ts);
   }
+  if (hasBaseline) {
+    const gap = !server.stats_at || Date.parse(ts)-Date.parse(server.stats_at)>600000;
+    db.prepare(`INSERT INTO split443(server_id,day,v4,v6,partial) VALUES(?,?,?,?,?)
+      ON CONFLICT(server_id,day) DO UPDATE SET v4=v4+excluded.v4,v6=v6+excluded.v6,
+      partial=max(partial,excluded.partial)`)
+      .run(server.id,dayOf(ts),bytes[4],bytes[6],Number(gap || prev.pid!==data.pid ||
+        data.status!=='ok' || prev.status!=='ok' || !prev.baseline_ready && dayOf(server.stats_at || ts)===dayOf(ts)));
+  }
+}
+
+function recordBackends(db,id,stats,previous,ts) {
+  if (!stats.backend_status || !previous?.backend_status) return;
+  const select = st => {
+    const names=new Set(st.backend_names || []);
+    return new Map((st.backends||[]).filter(b=>names.has(b.name) &&
+      [b.bin,b.bout].every(n=>Number.isSafeInteger(n) && n>=0)).map(b=>[b.name,b]));
+  };
+  const before=select(previous);
+  const insert=db.prepare(`INSERT INTO backend443(server_id,day,name,bytes) VALUES(?,?,?,?)
+    ON CONFLICT(server_id,day,name) DO UPDATE SET bytes=bytes+excluded.bytes`);
+  const restarted=stats.destinations?.pid && previous.destinations?.pid &&
+    stats.destinations.pid!==previous.destinations.pid;
+  for(const [name,b] of select(stats)) {
+    const old=before.get(name);
+    if (!old) continue;
+    const diff=k=>restarted || b[k]<old[k] ? b[k] : b[k]-old[k];
+    insert.run(id,dayOf(ts),name,diff('bin')+diff('bout'));
+  }
+}
+
+function report(db,days=1,id='',iso=new Date().toISOString()) {
+  const end=dayOf(iso),start=dayOf(new Date(Date.parse(iso)-(days-1)*86400000).toISOString());
+  const where=`WHERE day BETWEEN ? AND ? AND (?='' OR server_id=?)`;
+  const args=[start,end,id,id];
+  const daily=db.prepare(`SELECT day,sum(v4) v4,sum(v6) v6,count(*) nodes,max(partial) partial
+    FROM split443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
+  const backends=db.prepare(`SELECT name,sum(bytes) bytes,count(distinct server_id) nodes
+    FROM backend443 ${where} GROUP BY name ORDER BY bytes DESC,name`).all(...args);
+  const totals=db.prepare(`SELECT day,sum(bytes) bytes FROM backend443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
+  return {daily,backends,totals};
 }
 
 function summary(db, days, serverId='') {
@@ -63,4 +105,4 @@ function summary(db, days, serverId='') {
     WHERE day>=? AND (?='' OR d.server_id=?) GROUP BY d.server_id,ip
     ORDER BY sum(in_bytes+out_bytes) DESC,s.name,ip`).all(start,serverId,serverId);
 }
-module.exports = { instrument, record, summary };
+module.exports = { instrument, record, summary, report, recordBackends, valid };

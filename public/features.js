@@ -74,45 +74,34 @@ async function refreshTemplates() {
 function coverageTag(r) {
   return r.coverage===0 ? ' <span class="tag">缺少采样</span>' : r.coverage===1 ? ' <span class="tag warn">部分采样</span>' : '';
 }
-function ipBreakdown(rows, title, server, sample) {
-  const total = rows.reduce((a,r)=>a+r.in_bytes+r.out_bytes,0);
-  const pct = n => total ? (100*n/total).toFixed(1)+'%' : '—';
-  const status = sample?.status;
-  let notice = '在分组编辑中开启「按入口 IP 统计 443 流量」，再同步配置。';
-  if (server && state.groups.find(g=>g.id===server.group_id)?.ip_traffic) {
-    notice = '等待采集。请确认已同步配置，并使用 Agent 1.13.0 或更高版本。';
-    if (status==='ok') notice = rows.length ? '首次采样作为基准，此后按增量统计。' : '采集已开启，尚未观察到连接。';
-    if (status==='full') notice = '地址表已满，可能遗漏部分 IP。';
-    if (status==='error' || status==='incomplete') notice = '最近一次读取未完成，仅展示已采集数据。';
-    if (!liveHealth(server)) notice = '服务器离线，仅展示已采集数据。';
-  } else if (!server && rows.length) notice = '仅统计已采集的入口地址。占比按入站与出站之和计算。';
-  const summary = [4,6].map(f=>{
-    const bytes=rows.filter(r=>r.family===f).reduce((a,r)=>a+r.in_bytes+r.out_bytes,0);
-    return `<span class="tag">IPv${f}　${fmtBytes(bytes)} · ${pct(bytes)}</span>`;
-  }).join(' ');
-  return `<div class="panel"><h3>${esc(title)}</h3>
-    <p class="hint">${esc(notice)} NAT 环境显示 HAProxy 实际看到的目标地址。</p>
-    ${rows.length ? `<div class="row" style="margin-bottom:10px">${summary}</div>
-      <div class="tbl-wrap"><table>
-      <thead><tr>${server?'':'<th>服务器</th>'}<th>入口 IP</th><th>协议</th><th>入站</th><th>出站</th><th>合计</th><th>占比</th><th>最后采样</th></tr></thead>
-      <tbody>${rows.map(r=>`<tr>${server?'':'<td>'+esc(r.server_name)+'</td>'}
-        <td class="mono">${esc(r.ip)}</td><td>IPv${Number(r.family)}</td>
-        <td>${fmtBytes(r.in_bytes)}</td><td>${fmtBytes(r.out_bytes)}</td>
-        <td><b>${fmtBytes(r.in_bytes+r.out_bytes)}</b></td><td>${pct(r.in_bytes+r.out_bytes)}</td>
-        <td>${fmtTime(r.updated_at)}</td></tr>`).join('')}</tbody>
-      </table></div>` : ''}</div>`;
+function flowCards(flow={}) {
+  const d=flow.daily || [],b=flow.backends || [];
+  const amount=(rows,k)=>rows.length?fmtBytes(rows.reduce((n,r)=>n+r[k],0)):'—';
+  return `<div class="cards">
+    <div class="card"><div class="lbl">443 IPv4 入站</div><div class="num">${amount(d,'v4')}</div></div>
+    <div class="card"><div class="lbl">443 IPv6 入站</div><div class="num">${amount(d,'v6')}</div></div>
+    <div class="card"><div class="lbl">SNI 后端收发合计</div><div class="num">${amount(b,'bytes')}</div></div>
+  </div>`;
 }
-
+function backendTable(rows=[],title) {
+  const total=rows.reduce((a,b)=>a+b.bytes,0);
+  return `<div class="panel"><h3>${esc(title)}</h3>${rows.length?`<table>
+    <thead><tr><th>后端名称</th><th>总流量</th><th>占比</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td class="mono">${esc(r.name)}</td><td>${fmtBytes(r.bytes)}</td>
+    <td>${total?(100*r.bytes/total).toFixed(1)+'%':'—'}</td></tr>`).join('')}</tbody></table>`:'<div class="empty">等待后端采样</div>'}</div>`;
+}
+function flowDays(flow={}) {
+  const daily=new Map((flow.daily||[]).map(d=>[d.day,d]));
+  const totals=new Map((flow.totals||[]).map(d=>[d.day,d.bytes]));
+  const days=[...new Set([...daily.keys(),...totals.keys()])].sort().reverse();
+  return `<div class="panel"><h3>每日流量</h3>${days.length?`<table>
+    <thead><tr><th>日期</th><th>IPv4 入站</th><th>IPv6 入站</th><th>后端收发合计</th></tr></thead><tbody>
+    ${days.map(day=>{const d=daily.get(day);return `<tr><td>${esc(day)}${d?.partial?' · 部分采样':''}</td>
+      <td>${d?fmtBytes(d.v4):'—'}</td><td>${d?fmtBytes(d.v6):'—'}</td>
+      <td>${totals.has(day)?fmtBytes(totals.get(day)):'—'}</td></tr>`}).join('')}</tbody></table>`:'<div class="empty">等待采样</div>'}</div>`;
+}
 function viewTraffic() {
-  const history = state.dailyStats || [];
-  const rows = history.filter(r=>r.scope443 && r.coverage && (r.samples!==1 || r.coverage===2));
-  const sum = rows.reduce((a, r) => {
-    a.in += Number(r.in_bytes || 0); a.out += Number(r.out_bytes || 0);
-    a.beIn += Number(r.be_in_bytes || 0); a.beOut += Number(r.be_out_bytes || 0);
-    a.sessions += Number(r.sessions || 0);
-    return a;
-  }, { in: 0, out: 0, beIn: 0, beOut: 0, sessions: 0 });
-  const max = rows.reduce((m, r) => Math.max(m, Number(r.in_bytes || 0) + Number(r.out_bytes || 0)), 0);
+  const flow=state.flow443 || {};
   return `
   <div class="row" style="margin-bottom:14px">
     <select id="t-days" onchange="loadDailyStats(this.value)">
@@ -121,35 +110,12 @@ function viewTraffic() {
       <option value="90" ${state.trafficDays===90?'selected':''}>最近 90 天</option>
       <option value="365" ${state.trafficDays===365?'selected':''}>最近 1 年</option>
     </select>
-    <span class="hint">香港时间 · 两段分别统计，不能相加。旧版记录包含其他后端，仅供查阅。</span>
+    <span class="hint">香港时间 · 443 只计用户上传。后端按名称汇总多台服务器的收发量。</span>
   </div>
-  <div class="cards">
-    <div class="card"><div class="lbl">443 入口双向</div><div class="num">${rows.length?fmtBytes(sum.in+sum.out):'—'}</div>
-      <div class="hint">用户上传 ${rows.length?fmtBytes(sum.in):'—'}　用户下载 ${rows.length?fmtBytes(sum.out):'—'}</div></div>
-    <div class="card"><div class="lbl">SNI 后端双向</div><div class="num">${rows.length?fmtBytes(sum.beIn+sum.beOut):'—'}</div>
-      <div class="hint">发往后端 ${rows.length?fmtBytes(sum.beIn):'—'}　后端返回 ${rows.length?fmtBytes(sum.beOut):'—'}</div></div>
-  </div>
-  ${state.ipTraffic?.length?ipBreakdown(state.ipTraffic,'443 入口 IP 流量 · 最近 '+state.trafficDays+' 天'):''}
-  <div class="panel"><h3>每日流量趋势</h3>
-  ${history.length ? `<table>
-    <thead><tr><th>日期</th><th>443 双向</th><th>用户上传</th><th>用户下载</th><th>发往后端</th><th>后端返回</th><th>会话</th><th>服务器</th><th>异常后端</th><th>趋势</th></tr></thead>
-    <tbody>${history.map(r => {
-      const tot = Number(r.in_bytes || 0) + Number(r.out_bytes || 0);
-      const pct = max > 0 ? Math.min(100,Math.round(tot / max * 100)) : 0;
-      return `<tr>
-        <td style="white-space:nowrap">${esc(r.day)}${coverageTag(r)}${r.scope443===0?' · 旧口径':r.scope443===1?' · 部分路由':''}</td>
-        ${r.scope443 && r.samples===1 && r.coverage===1 ? '<td colspan="9">等待第二次采样</td></tr>' : r.coverage===0 ? '<td colspan="9">缺少原始采样，无法核算</td></tr>' : `
-        <td><b>${fmtBytes(tot)}</b></td>
-        <td>↓ ${fmtBytes(r.in_bytes)}</td>
-        <td>↑ ${fmtBytes(r.out_bytes)}</td>
-        <td>↓ ${fmtBytes(r.be_in_bytes)}</td>
-        <td>↑ ${fmtBytes(r.be_out_bytes)}</td>
-        <td>${fmtCount(r.sessions)}</td>
-        <td>${r.servers}</td>
-        <td>${r.srv_down ? `<span class="tag err">${r.srv_down}</span>` : '<span class="tag ok">0</span>'}</td>
-        <td><div class="bar"><div class="bar-fill" style="width:${pct}%"></div></div></td>
-      </tr>`}`;
-    }).join('')}</tbody></table>` : '<div class="empty">暂无流量数据</div>'}
+  ${flowCards(flow)}
+  ${backendTable(flow.backends,'各 SNI 后端总流量')}
+  ${flowDays(flow)}
+  <div class="hint">分项从启用采集时开始计算。未采集显示 —。
   </div>`;
 }
 
@@ -452,13 +418,10 @@ let trafficRequest=0;
 async function loadDailyStatsQuiet(days) {
   const request=++trafficRequest;
   try {
-    const [rows,ips]=await Promise.all([
-      apiGet('/api/daily-stats?days='+days),
-      apiGet('/api/ip-traffic?days='+days).catch(()=>{ toast('IP 流量读取失败','err'); return []; })
-    ]);
-    if (request===trafficRequest) { state.dailyStats=rows; state.ipTraffic=ips; }
+    const report=await apiGet('/api/flow443?days='+days);
+    if (request===trafficRequest) state.flow443=report;
   } catch(e) {
-    if (request===trafficRequest) { state.dailyStats=[]; state.ipTraffic=[]; toast('流量统计读取失败','err'); }
+    if (request===trafficRequest) { state.flow443=null; toast('流量统计读取失败','err'); }
   }
 }
 /* ---------------- 后端健康去抖展示 ----------------

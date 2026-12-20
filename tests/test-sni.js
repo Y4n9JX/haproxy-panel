@@ -47,5 +47,15 @@ try {
   const t=db.prepare('select * from daily_stats').get();
   assert.deepEqual([t.in_bytes,t.be_in_bytes,t.samples,t.scope443],[16,10,2,2]);
   assert.equal(db.prepare('select * from daily_pre443').get().be_in_bytes,200);
+  const sample=(rx4,rx6,tx,a,b)=>({...d,backends:[row('a',a),row('b',b),row('monitor',9000)],destinations:{
+    status:'ok',pid:'123',rows:[
+      {ip:'192.0.2.1',in_bytes:rx4,out_bytes:tx},{ip:'2001:db8::1',in_bytes:rx6,out_bytes:tx}]}});
+  probe.saveStats('s',sample(10,20,100,11,17));
+  probe.saveStats('s',sample(14,29,9000,18,30));
+  probe.saveStats('s',sample(14,29,9000,18,30));
+  const report=probe.getStats('s',10).flow_today;
+  assert.deepEqual(report.daily.map(d=>[d.v4,d.v6]),[[4,9]]);
+  assert.deepEqual(report.backends.map(b=>[b.name,b.bytes]),[['b',39],['a',21]]);
+  console.log('PASS inbound-only IPv4/IPv6 and unique backend totals');
   console.log('PASS legacy archive and isolated daily counters');
 } finally { db.close();fs.rmSync(process.env.DATA_DIR,{recursive:true,force:true}); }

@@ -260,6 +260,18 @@ db.exec(`CREATE TABLE IF NOT EXISTS ip_traffic_daily (
 CREATE INDEX IF NOT EXISTS idx_ip_day ON ip_traffic_daily(day);`);
 ensureColumn('daily_stats','coverage','INTEGER NOT NULL DEFAULT -1');
 require('./daily').migrate(db);
+db.exec(`CREATE TABLE IF NOT EXISTS split443 (
+  server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  day TEXT NOT NULL, v4 INTEGER NOT NULL, v6 INTEGER NOT NULL,
+  partial INTEGER NOT NULL, PRIMARY KEY(server_id,day)
+);
+CREATE TABLE IF NOT EXISTS backend443 (
+  server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  day TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL,
+  PRIMARY KEY(server_id,day,name)
+);
+CREATE INDEX IF NOT EXISTS idx_split443_day ON split443(day);
+CREATE INDEX IF NOT EXISTS idx_backend443_day ON backend443(day);`);
 ensureColumn('daily_stats','scope443','INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE TABLE IF NOT EXISTS daily_pre443 AS SELECT * FROM daily_stats WHERE 0');
 ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");

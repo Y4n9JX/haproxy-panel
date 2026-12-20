@@ -523,9 +523,10 @@ route('GET', '/api/events/poll', (req, res, p, url) => {
 route('GET', '/api/servers', (req, res) => {
   const rows = db.prepare('SELECT * FROM servers ORDER BY group_id, name').all();
   const today = require('./daily').dayOf(now());
-  const totals = new Map(db.prepare('SELECT * FROM daily_stats WHERE day=? AND scope443>0').all(today).map(x=>[x.server_id,x]));
+  const totals = new Map(db.prepare('SELECT * FROM split443 WHERE day=?').all(today).map(x=>[x.server_id,x]));
+  const backends = new Map(db.prepare('SELECT server_id,sum(bytes) bytes,count(*) routes FROM backend443 WHERE day=? GROUP BY server_id').all(today).map(x=>[x.server_id,x]));
   // 附加后端健康去抖状态（瞬时异常 vs 确认异常）
-  json(res, 200, rows.map(r => ({ ...rowToServer(r), today443: totals.get(r.id) || null, health: scheduler.getHealth(r.id) })));
+  json(res, 200, rows.map(r => ({ ...rowToServer(r), today443: totals.get(r.id) || null, backend443: backends.get(r.id) || null, health: scheduler.getHealth(r.id) })));
 });
 
 /**
@@ -1326,6 +1327,11 @@ route('GET', '/api/servers/:id/health', (req, res, p) => {
 // ============================================================
 // 每日流量（按天汇总，长期保留）
 // ============================================================
+route('GET', '/api/flow443', (req,res,p,url) => {
+  const days=Math.min(365,Math.max(1,Math.floor(Number(url.searchParams.get('days')) || 30)));
+  json(res,200,require('./ip-traffic').report(db,days));
+});
+
 route('GET', '/api/ip-traffic', (req, res, p, url) => {
   const days = Math.min(365,Math.max(1,Math.floor(Number(url.searchParams.get('days')) || 30)));
   json(res,200,require('./ip-traffic').summary(db,days));

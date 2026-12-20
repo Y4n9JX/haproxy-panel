@@ -83,7 +83,7 @@ window.__hapParameterize = function (content, selected) {
 
 /* ============ state ============ */
 const state = { groups: [], servers: [], logs: [], stats: {}, view: (localStorage.getItem('hp.view') || 'overview'), user: null,
-  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], ipTraffic: [], trafficDays: [7,30,90,365].includes(Number(localStorage.getItem('hp.days'))) ? Number(localStorage.getItem('hp.days')) : 30, selected: new Set() };
+  templates: [], audit: [], alerts: [], alertSettings: null, flow443: null, trafficDays: [7,30,90,365].includes(Number(localStorage.getItem('hp.days'))) ? Number(localStorage.getItem('hp.days')) : 30, selected: new Set() };
 
 /* ============ 数据变更推送（SSE 优先，轮询兜底） ============ */
 
@@ -419,16 +419,17 @@ window.setGroupOpen = function (id, open) {
 };
 
 function flowCell(s,backend=false) {
-  const d=s.today443;
-  const status=backend?s.stats?.backend_status:s.stats?.entrance_status;
-  if (!s.stats?.backend_status) return '<span class="hint">等待新采样</span>';
-  if (status==='unknown') return '<span class="hint">'+(backend?'无独立后端计数':'未识别 443 监听')+'</span>';
-  if (!d || (d.samples<2 && d.coverage!==2) || !d.coverage) return '<span class="hint">等待流量增量</span>';
-  const a=backend?d.be_in_bytes:d.in_bytes, b=backend?d.be_out_bytes:d.out_bytes;
-  const note=!s.online?'离线记录':d.scope443===1?'部分路由':d.coverage===1?'部分采样':'';
-  return `<b>${fmtBytes(a+b)}</b> <span class="hint">${note}</span>
-    <div class="hint">${backend?'发往后端':'用户上传'} ${fmtBytes(a)}</div>
-    <div class="hint">${backend?'后端返回':'用户下载'} ${fmtBytes(b)}</div>`;
+  const d=s.today443, b=s.backend443;
+  const muted=t=>'<span class="hint">'+t+'</span>';
+  if (!s.online && !d && !b) return muted('离线 · 暂无数据');
+  if (!s.stats?.backend_status) return muted('暂无 443 采样');
+  if (backend) return b?`<b>${fmtBytes(b.bytes)}</b>
+    <div class="hint">${b.routes} 个后端 · 收发合计</div>
+    <button class="btn sm" onclick="showTraffic('${s.id}')">查看各后端</button>`:muted('等待后端采样');
+  if (!d) return muted(s.stats?.destinations?.status==='ok'?'等待第二次采样':'尚未采集 IPv4 / IPv6');
+  const stale=!s.online||s.stats?.destinations?.status!=='ok';
+  return `<div><b>${fmtBytes(d.v4+d.v6)}</b> ${muted(stale?'上次采样':d.partial?'部分采样':'')}</div>
+    <div class="hint">IPv4　${fmtBytes(d.v4)}</div><div class="hint">IPv6　${fmtBytes(d.v6)}</div>`;
 }
 
 /** 单台服务器行 */
@@ -496,13 +497,14 @@ function viewServers() {
   if (orphan.length) groups.push({ g: { id: '__orphan__', name: '未分组' }, ss: orphan });
 
   const head = `<table>
-    <thead><tr><th style="width:34px"><input type="checkbox" aria-label="全选当前可见服务器" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="香港时间当日用户上传和下载">今日 443 入口</th><th title="香港时间当日转发和回传">今日 SNI 后端</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
+    <thead><tr><th style="width:34px"><input type="checkbox" aria-label="全选当前可见服务器" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="香港时间当日用户上传">今日 443 入站</th><th title="香港时间当日转发和回传">今日 SNI 后端</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
 
   const bodies = groups.map(({ g, ss }) => {
     const open = isGroupOpen(g.id);
     const sum = groupSummary(ss);
-    const measured=ss.map(s=>s.today443).filter(d=>d?.coverage && (d.samples>1 || d.coverage===2));
-    const amount=(a,b)=>measured.length?fmtBytes(measured.reduce((n,d)=>n+d[a]+d[b],0)):'—';
+    const measured=ss.map(s=>s.today443).filter(Boolean);
+    const amount=k=>measured.length?fmtBytes(measured.reduce((n,d)=>n+d[k],0)):'—';
+    const backendTotals=ss.map(s=>s.backend443).filter(Boolean);
     const health = sum.total
       ? (sum.down > 0
           ? `<span class="tag err">异常 ${sum.up}/${sum.total}</span>`
@@ -517,7 +519,7 @@ function viewServers() {
             <b>${esc(g.name)}</b>
             <span class="tag">${sum.count} 台</span>
             <span class="tag ${sum.online === sum.count ? 'ok' : (sum.online ? 'warn' : 'err')}">在线 ${sum.online}/${sum.count}</span>
-            <span class="hint">今日 443 ${amount('in_bytes','out_bytes')}　SNI 后端 ${amount('be_in_bytes','be_out_bytes')} · 已采集 ${measured.length}/${ss.length}</span>
+            <span class="hint">今日 443 入站　IPv4 ${amount('v4')} · IPv6 ${amount('v6')}　后端 ${backendTotals.length?fmtBytes(backendTotals.reduce((n,d)=>n+d.bytes,0)):'—'} · 已采集 ${measured.length}/${ss.length}</span>
             ${health}
             <span class="grp-ops" onclick="event.stopPropagation()">
               ${g.id === '__orphan__' ? '' : `<button class="btn sm" onclick="openGroup('${esc(g.id)}')">管理</button>
@@ -872,7 +874,7 @@ window.editGroup = function (id) {
       </div>
     </div>
     <div class="field">
-      <label><input type="checkbox" style="width:auto" id="g-ip-traffic" ${g?.ip_traffic ? 'checked' : ''}> 按入口 IP 统计 443 流量</label>
+      <label><input type="checkbox" style="width:auto" id="g-ip-traffic" ${g?.ip_traffic ? 'checked' : ''}> 按 IPv4 / IPv6 统计 443 入站</label>
       <div class="hint">需要 Agent 1.13.0 及以上。配置同步后生效，使用一个空闲连接跟踪槽位。建议先预览差异。</div>
     </div>
     <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
@@ -1649,8 +1651,7 @@ window.showTraffic = async function (id) {
         <td><span class="tag ${cls}">${esc(stText)}</span></td>
         <td class="mono">${esc(sv.check_status || '-')}</td>
         <td class="mono">${esc(sv.last_chk || '-')}</td>
-        <td class="mono">${fmtBytes(sv.bin)}</td>
-        <td class="mono">${fmtBytes(sv.bout)}</td>
+        <td class="mono">${fmtBytes(sv.bin+sv.bout)}</td>
         <td class="mono">${Number(sv.ereq || 0)}/${Number(sv.econ || 0)}/${Number(sv.eresp || 0)}${reasonText}${errText}</td>
         <td class="mono">${Number(sv.dreq || 0)}/${Number(sv.dcon || 0)}</td>
       </tr>`;
@@ -1658,48 +1659,27 @@ window.showTraffic = async function (id) {
     const abn = (b.abnormal || []);
     const beAbnTag = b.backend_abnormal ? ' <span class="tag err" title="该后端整体被停用(MAINT/DOWN/NOLB)">后端停用</span>' : '';
     const abnRows = abn.length
-      ? '<tr><td colspan="9" style="background:var(--bg2);color:var(--err)">异常后端：' +
+      ? '<tr><td colspan="8" style="background:var(--bg2);color:var(--err)">异常后端：' +
           esc(abn.map(a => a.name + '(' + (a.reasons || []).join(',') + ')').join('  ')) + '</td></tr>'
       : '';
     const updown = Number(b.srv_up || 0) + '/' + Number(b.srv_total || 0);
-    return `<tr><td colspan="9" style="background:var(--bg2);padding-top:10px">
-        <b class="mono">${esc(b.name)}</b>${abnBadge(b)}${beAbnTag} <span class="hint">UP ${updown} / 入 ${fmtBytes(b.bin)} / 出 ${fmtBytes(b.bout)} / 会话 ${Number(b.stot || 0)}</span>
+    return `<tr><td colspan="8" style="background:var(--bg2);padding-top:10px">
+        <b class="mono">${esc(b.name)}</b>${abnBadge(b)}${beAbnTag} <span class="hint">UP ${updown} / 收发 ${fmtBytes(b.bin+b.bout)} / 会话 ${Number(b.stot || 0)}</span>
       </td></tr>
-      ${servers || '<tr><td colspan="9" class="hint">（无SNI 后端明细（运行累计））</td></tr>'}
+      ${servers || '<tr><td colspan="8" class="hint">（暂无后端服务器）</td></tr>'}
       ${abnRows}`;
   }).join('');
 
-  // 每日流量（按天聚合的日增量）
-  const daily = (d.daily || []).map(x => `<tr>
-    <td class="mono">${esc(x.date)}${coverageTag(x)}${x.scope443===0?' · 旧口径':x.scope443===1?' · 部分路由':''}</td>
-    <td class="mono">${x.coverage===0?'—':fmtBytes(x.in_bytes)}</td>
-    <td class="mono">${x.coverage===0?'—':fmtBytes(x.out_bytes)}</td>
-    <td class="mono">${x.coverage===0?'—':fmtBytes(x.be_in_bytes)}</td>
-    <td class="mono">${x.coverage===0?'—':fmtBytes(x.be_out_bytes)}</td>
-    <td class="mono">${Number(x.srv_up || 0)}/${Number(x.srv_total || 0)}</td>
-  </tr>`).join('');
-
-  openModal('流量统计 · ' + (d.server_name || ''), `
-    <div class="cards">
-      <div class="card"><div class="lbl">今日 443 入口</div>${flowCell(s)}</div>
-      <div class="card"><div class="lbl">今日 SNI 后端</div>${flowCell(s,true)}</div>
-    </div>
-    <p class="hint">按香港时间统计。用户上传经 443 转发到后端，后端响应经 443 返回用户。两段分别计量，同一份数据只看一段即可。</p>
-    <p>HAProxy 运行累计（重载可能归零）</p>
-    <div class="cards">
-      <div class="card">用户上传 / 下载<div>${!cur?.backend_status||cur.entrance_status==='unknown'?'—':fmtBytes(cur.in_bytes)+' / '+fmtBytes(cur.out_bytes)}</div></div>
-      <div class="card">发往后端 / 后端返回<div>${!cur?.backend_status||cur.backend_status==='unknown'?'—':fmtBytes(cur.backend_in_bytes)+' / '+fmtBytes(cur.backend_out_bytes)}</div></div>
-      <div class="card">当前连接 / 累计会话<div>${!cur?.backend_status||cur.entrance_status==='unknown'?'—':(s.online?fmtCount(cur.current_sessions):'—')+' / '+fmtCount(cur.sessions)}</div></div>
-    </div>
-    <div class="hint" style="margin-bottom:8px">数据时间：${esc(fmtTime(d.current_at))} · 入口：${esc((cur && cur.frontend_name) || '-')}</div>
-    ${d.ip_today?.length||cur?.destinations?ipBreakdown(d.ip_today || [], '今日 443 入口 IP 流量', s, cur?.destinations):''}
-    <div class="panel"><h3>SNI 后端明细（运行累计）</h3>
-      <table><thead><tr><th>后端服务器</th><th>转发到</th><th>状态</th><th>检查</th><th>上次检查</th><th>发往后端</th><th>后端返回</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
-      <tbody>${beRows || '<tr><td colspan="9" class="hint">暂无数据</td></tr>'}</tbody></table>
-    </div>
-    <div class="panel"><h3>每日流量</h3>
-      <table><thead><tr><th>日期</th><th>用户上传</th><th>用户下载</th><th>发往后端</th><th>后端返回</th><th>UP/总</th></tr></thead>
-      <tbody>${daily || '<tr><td colspan="6" class="hint">暂无每日统计</td></tr>'}</tbody></table>
+  const flow=d.flow_today || {};
+  openModal('流量统计 · ' + (d.server_name || s.name), `
+    ${flowCards(flow)}
+    <p class="hint">香港时间 · 今日 443 入站按用户连接的地址类型统计。各后端合计包含转发和返回，前后两段独立计数。</p>
+    ${backendTable(flow.backends,'今日各后端总流量')}
+    ${flowDays(d.flow)}
+    <div class="hint">最近采样 ${esc(fmtTime(d.current_at))} · 当前连接 ${s.online&&cur?fmtCount(cur.current_sessions):'—'} · 累计会话 ${cur?fmtCount(cur.sessions):'—'}</div>
+    <div class="panel"><h3>SNI 后端健康与运行累计</h3>
+      <table><thead><tr><th>后端服务器</th><th>转发到</th><th>状态</th><th>检查</th><th>上次检查</th><th>收发合计</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
+      <tbody>${beRows || '<tr><td colspan="8" class="hint">暂无数据</td></tr>'}</tbody></table>
     </div>
   `, '<button class="btn" data-close>关闭</button>');
 };
