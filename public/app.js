@@ -83,7 +83,7 @@ window.__hapParameterize = function (content, selected) {
 
 /* ============ state ============ */
 const state = { groups: [], servers: [], logs: [], stats: {}, view: (localStorage.getItem('hp.view') || 'overview'), user: null,
-  templates: [], audit: [], alerts: [], alertSettings: null, flow443: null, trafficDays: [7,30,90,365].includes(Number(localStorage.getItem('hp.days'))) ? Number(localStorage.getItem('hp.days')) : 30, selected: new Set() };
+  templates: [], audit: [], alerts: [], alertSettings: null, flow443: null, trafficGroup: '', trafficDays: [7,30,90,365].includes(Number(localStorage.getItem('hp.days'))) ? Number(localStorage.getItem('hp.days')) : 30, selected: new Set() };
 
 /* ============ 数据变更推送（SSE 优先，轮询兜底） ============ */
 

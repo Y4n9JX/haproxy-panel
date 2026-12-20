@@ -86,8 +86,8 @@ function flowCards(flow={}) {
 function backendTable(rows=[],title) {
   const total=rows.reduce((a,b)=>a+b.bytes,0);
   return `<div class="panel"><h3>${esc(title)}</h3>${rows.length?`<table>
-    <thead><tr><th>后端名称</th><th>总流量</th><th>占比</th></tr></thead>
-    <tbody>${rows.map(r=>`<tr><td class="mono">${esc(r.name)}</td><td>${fmtBytes(r.bytes)}</td>
+    <thead><tr><th>分组</th><th>后端名称</th><th>总流量</th><th>占比</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr><td>${esc(r.group_name||"已删除分组")}</td><td class="mono">${esc(r.name)}</td><td>${fmtBytes(r.bytes)}</td>
     <td>${total?(100*r.bytes/total).toFixed(1)+'%':'—'}</td></tr>`).join('')}</tbody></table>`:'<div class="empty">等待后端采样</div>'}</div>`;
 }
 function flowDays(flow={}) {
@@ -100,26 +100,54 @@ function flowDays(flow={}) {
       <td>${d?fmtBytes(d.v4):'—'}</td><td>${d?fmtBytes(d.v6):'—'}</td>
       <td>${totals.has(day)?fmtBytes(totals.get(day)):'—'}</td></tr>`}).join('')}</tbody></table>`:'<div class="empty">等待采样</div>'}</div>`;
 }
+function trafficChecks(checks=[]) {
+  const labels={waiting:'等待采样',warn:'差异较大',ok:'正常',stale:'采样过期'};
+  const rows=checks.map(r=>{
+    const a=r.audit||{};
+    const status=Date.now()-Date.parse(r.sampled_at)>60000?'stale':a.status||'waiting';
+    return {...r,a,status};
+  });
+  const warn=rows.filter(r=>r.status==='warn').length;
+  const ok=rows.filter(r=>r.status==='ok').length;
+  const groups=new Map(state.groups.map(g=>[g.id,g.name]));
+  return `<details class="panel" ${warn?'open':''}>
+    <summary style="cursor:pointer">前后端流量核对 · 正常 ${ok} 台 · <span style="color:${warn?'#e6a23c':'inherit'}">差异较大 ${warn} 台</span> · 等待或过期 ${rows.length-ok-warn} 台</summary>
+    <p class="hint">最近 4 个采样间隔，分别核对上传与下载。两个方向的差额合计达到 1 MiB 且超过 5% 时提示。重载后重新采样。</p>
+    <div style="overflow:auto"><table><thead><tr><th>分组</th><th>服务器</th><th>状态</th><th>差额</th><th>差异率</th><th>最近采样</th></tr></thead>
+    <tbody>${rows.map(({name,group_id,status,a,sampled_at})=>{
+      const ready=status==='warn'||status==='ok';
+      return `<tr><td>${esc(groups.get(group_id)||'—')}</td><td>${esc(name)}</td>
+        <td style="color:${status==='warn'?'#e6a23c':'inherit'}">${labels[status]}</td>
+        <td>${ready?fmtBytes(a.errors):'—'}</td><td>${ready?a.pct.toFixed(2)+'%':'—'}</td>
+        <td>${esc(new Date(sampled_at).toLocaleString('zh-CN',{timeZone:'Asia/Hong_Kong',hour12:false}))}</td></tr>`;
+    }).join('')}</tbody></table></div></details>`;
+}
 function viewTraffic() {
   const flow=state.flow443 || {};
   return `
   <div class="row" style="margin-bottom:14px">
-    <select id="t-days" onchange="loadDailyStats(this.value)">
+    <select id="t-group" aria-label="流量分组" onchange="loadDailyStats(state.trafficDays,this.value)">
+      <option value="">全部分组</option>
+      ${state.groups.map(g=>`<option value="${esc(g.id)}" ${state.trafficGroup===g.id?'selected':''}>${esc(g.name)}</option>`).join('')}
+    </select>
+    <select id="t-days"  onchange="loadDailyStats(this.value)">
       <option value="7" ${state.trafficDays===7?'selected':''}>最近 7 天</option>
       <option value="30" ${state.trafficDays===30?'selected':''}>最近 30 天</option>
       <option value="90" ${state.trafficDays===90?'selected':''}>最近 90 天</option>
       <option value="365" ${state.trafficDays===365?'selected':''}>最近 1 年</option>
     </select>
-    <span class="hint">香港时间 · 443 只计用户上传。后端按名称汇总多台服务器的收发量。</span>
+    <span class="hint">香港时间 · 443 只计用户上传。同一分组内按后端名称汇总收发量。</span>
   </div>
   ${flowCards(flow)}
+  ${trafficChecks(flow.checks)}
   ${backendTable(flow.backends,'各 SNI 后端总流量')}
   ${flowDays(flow)}
   <div class="hint">分项从启用采集时开始计算。未采集显示 —。
   </div>`;
 }
 
-window.loadDailyStats = async function (days) {
+window.loadDailyStats = async function (days,group=state.trafficGroup) {
+  state.trafficGroup=group;
   state.trafficDays=Number(days);
   localStorage.setItem('hp.days',String(state.trafficDays));
   await loadDailyStatsQuiet(state.trafficDays);
@@ -418,7 +446,7 @@ let trafficRequest=0;
 async function loadDailyStatsQuiet(days) {
   const request=++trafficRequest;
   try {
-    const report=await apiGet('/api/flow443?days='+days);
+    const report=await apiGet('/api/flow443?days='+days+'&group_id='+encodeURIComponent(state.trafficGroup||''));
     if (request===trafficRequest) state.flow443=report;
   } catch(e) {
     if (request===trafficRequest) { state.flow443=null; toast('流量统计读取失败','err'); }

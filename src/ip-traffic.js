@@ -2,6 +2,25 @@
 const { isIP } = require('node:net');
 const { dayOf } = require('./daily');
 
+// Only edit the frontends/listens that contain our 443 counter rule.
+function continuous(content) {
+  const lines=content.split('\n');
+  let start=-1, tracked=false, enabled=false;
+  const insert=[];
+  for(let i=0;i<=lines.length;i++) {
+    const line=(lines[i]||'').split('#')[0].trim();
+    if(i===lines.length || /^(?:global|defaults|frontend|listen|backend|peers|resolvers|userlist|program|cache|ring|mailers|log-forward)\b/i.test(line)) {
+      if(start>=0 && tracked && !enabled) insert.push(start+1);
+      start=/^(frontend|listen)\s/i.test(line)?i:-1;
+      tracked=false; enabled=false;
+    }
+    if(/\btable\s+hp_panel_dst443\b/.test(line)) tracked=true;
+    if(/^(?:no\s+)?option\s+contstats\b/i.test(line)) enabled=true;
+  }
+  for(const index of insert.reverse()) lines.splice(index,0,'    option contstats');
+  return lines.join('\n');
+}
+
 function instrument(content) {
   if (/\bhp_panel_dst443\b/.test(content.replace(/#.*$/gm, ''))) {
     throw new Error('模板已使用 hp_panel_dst443，请先移除重复的统计配置');
@@ -29,7 +48,7 @@ function instrument(content) {
   for (const index of [...inserts].reverse()) {
     lines.splice(index+1,0,`    tcp-request connection track-sc${slot} dst table hp_panel_dst443 if { dst_port 443 }`);
   }
-  return lines.join('\n') + '\nbackend hp_panel_dst443\n    mode tcp\n    stick-table type ipv6 size 4k store bytes_in_cnt,bytes_out_cnt\n';
+  return continuous(lines.join('\n')) + '\nbackend hp_panel_dst443\n    mode tcp\n    stick-table type ipv6 size 4k store bytes_in_cnt,bytes_out_cnt\n';
 }
 
 function valid(d) {
@@ -57,15 +76,15 @@ function record(db, server, data, ts) {
   }
   if (hasBaseline) {
     const gap = !server.stats_at || Date.parse(ts)-Date.parse(server.stats_at)>600000;
-    db.prepare(`INSERT INTO split443(server_id,day,v4,v6,partial) VALUES(?,?,?,?,?)
-      ON CONFLICT(server_id,day) DO UPDATE SET v4=v4+excluded.v4,v6=v6+excluded.v6,
+    db.prepare(`INSERT INTO split443(server_id,group_id,day,v4,v6,partial) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(server_id,group_id,day) DO UPDATE SET v4=v4+excluded.v4,v6=v6+excluded.v6,
       partial=max(partial,excluded.partial)`)
-      .run(server.id,dayOf(ts),bytes[4],bytes[6],Number(gap || prev.pid!==data.pid ||
+      .run(server.id,server.group_id ?? db.prepare('SELECT group_id FROM servers WHERE id=?').get(server.id).group_id,dayOf(ts),bytes[4],bytes[6],Number(gap || prev.pid!==data.pid ||
         data.status!=='ok' || prev.status!=='ok' || !prev.baseline_ready && dayOf(server.stats_at || ts)===dayOf(ts)));
   }
 }
 
-function recordBackends(db,id,stats,previous,ts) {
+function recordBackends(db,id,stats,previous,ts,groupId) {
   if (!stats.backend_status || !previous?.backend_status) return;
   const select = st => {
     const names=new Set(st.backend_names || []);
@@ -73,28 +92,32 @@ function recordBackends(db,id,stats,previous,ts) {
       [b.bin,b.bout].every(n=>Number.isSafeInteger(n) && n>=0)).map(b=>[b.name,b]));
   };
   const before=select(previous);
-  const insert=db.prepare(`INSERT INTO backend443(server_id,day,name,bytes) VALUES(?,?,?,?)
-    ON CONFLICT(server_id,day,name) DO UPDATE SET bytes=bytes+excluded.bytes`);
+  const insert=db.prepare(`INSERT INTO backend443(server_id,group_id,day,name,bytes) VALUES(?,?,?,?,?)
+    ON CONFLICT(server_id,group_id,day,name) DO UPDATE SET bytes=bytes+excluded.bytes`);
   const restarted=stats.destinations?.pid && previous.destinations?.pid &&
     stats.destinations.pid!==previous.destinations.pid;
   for(const [name,b] of select(stats)) {
     const old=before.get(name);
     if (!old) continue;
     const diff=k=>restarted || b[k]<old[k] ? b[k] : b[k]-old[k];
-    insert.run(id,dayOf(ts),name,diff('bin')+diff('bout'));
+    insert.run(id,groupId,dayOf(ts),name,diff('bin')+diff('bout'));
   }
 }
 
-function report(db,days=1,id='',iso=new Date().toISOString()) {
+function report(db,days=1,id='',iso=new Date().toISOString(),group='') {
   const end=dayOf(iso),start=dayOf(new Date(Date.parse(iso)-(days-1)*86400000).toISOString());
-  const where=`WHERE day BETWEEN ? AND ? AND (?='' OR server_id=?)`;
-  const args=[start,end,id,id];
+  const where=`WHERE day BETWEEN ? AND ? AND (?='' OR server_id=?) AND (?='' OR group_id=?)`;
+  const args=[start,end,id,id,group,group];
   const daily=db.prepare(`SELECT day,sum(v4) v4,sum(v6) v6,count(*) nodes,max(partial) partial
     FROM split443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
-  const backends=db.prepare(`SELECT name,sum(bytes) bytes,count(distinct server_id) nodes
-    FROM backend443 ${where} GROUP BY name ORDER BY bytes DESC,name`).all(...args);
+  const backends=db.prepare(`SELECT group_id,(SELECT name FROM groups WHERE id=backend443.group_id) group_name,name,sum(bytes) bytes,count(distinct server_id) nodes
+    FROM backend443 ${where} GROUP BY group_id,name ORDER BY bytes DESC,group_id,name`).all(...args);
   const totals=db.prepare(`SELECT day,sum(bytes) bytes FROM backend443 ${where} GROUP BY day ORDER BY day DESC`).all(...args);
-  return {daily,backends,totals};
+  const checks=db.prepare(`SELECT s.id,s.name,s.group_id,c.sampled_at,c.received_at,c.audit
+    FROM traffic_cursor c JOIN servers s ON s.id=c.server_id
+    WHERE (?='' OR s.id=?) AND (?='' OR s.group_id=?) ORDER BY s.name`)
+    .all(id,id,group,group).map(r=>({...r,audit:JSON.parse(r.audit||'null')}));
+  return {daily,backends,totals,checks};
 }
 
 function summary(db, days, serverId='') {
@@ -105,4 +128,4 @@ function summary(db, days, serverId='') {
     WHERE day>=? AND (?='' OR d.server_id=?) GROUP BY d.server_id,ip
     ORDER BY sum(in_bytes+out_bytes) DESC,s.name,ip`).all(start,serverId,serverId);
 }
-module.exports = { instrument, record, summary, report, recordBackends, valid };
+module.exports = { continuous, instrument, record, summary, report, recordBackends, valid };

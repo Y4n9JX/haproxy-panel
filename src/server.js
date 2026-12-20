@@ -213,7 +213,11 @@ route('POST', '/api/probe/poll', async (req, res) => {
   if (!server) return json(res, 401, { error: '探针凭据无效' });
   // 心跳携带的 host_ip 用于 IP 自动纠正（换 IP / 云厂商漂移）
   const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version, clientIp(req), b.heartbeat === true, b.host_ipv6);
-  // 探针顺带上报流量统计（60 秒心跳一次）
+  if(b.heartbeat===true && b.sample) {
+    const saved=probe.saveStats(server.id,b.sample.stats,b.sample);
+    return json(res,200,{ok:true,ack:saved?b.sample.seq:null,tasks:[]});
+  }
+  // Legacy agents
   if (b.stats && typeof b.stats === 'object') {
     try { probe.saveStats(server.id, b.stats); } catch (e) { console.error('[stats]',e.message); }
   }
@@ -523,7 +527,7 @@ route('GET', '/api/events/poll', (req, res, p, url) => {
 route('GET', '/api/servers', (req, res) => {
   const rows = db.prepare('SELECT * FROM servers ORDER BY group_id, name').all();
   const today = require('./daily').dayOf(now());
-  const totals = new Map(db.prepare('SELECT * FROM split443 WHERE day=?').all(today).map(x=>[x.server_id,x]));
+  const totals = new Map(db.prepare('SELECT server_id,sum(v4) v4,sum(v6) v6,max(partial) partial FROM split443 WHERE day=? GROUP BY server_id').all(today).map(x=>[x.server_id,x]));
   const backends = new Map(db.prepare('SELECT server_id,sum(bytes) bytes,count(*) routes FROM backend443 WHERE day=? GROUP BY server_id').all(today).map(x=>[x.server_id,x]));
   // 附加后端健康去抖状态（瞬时异常 vs 确认异常）
   json(res, 200, rows.map(r => ({ ...rowToServer(r), today443: totals.get(r.id) || null, backend443: backends.get(r.id) || null, health: scheduler.getHealth(r.id) })));
@@ -1329,7 +1333,7 @@ route('GET', '/api/servers/:id/health', (req, res, p) => {
 // ============================================================
 route('GET', '/api/flow443', (req,res,p,url) => {
   const days=Math.min(365,Math.max(1,Math.floor(Number(url.searchParams.get('days')) || 30)));
-  json(res,200,require('./ip-traffic').report(db,days));
+  json(res,200,require('./ip-traffic').report(db,days,'',now(),String(url.searchParams.get('group_id')||'')));
 });
 
 route('GET', '/api/ip-traffic', (req, res, p, url) => {

@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.14.1';
+const AGENT_VERSION = '1.15.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -165,8 +165,64 @@ function traffic443(frontends, backends, config) {
     backend_in_bytes:sum(be,'bin'),backend_out_bytes:sum(be,'bout')};
 }
 
+// Each file is a durable snapshot plus the deltas since the previous sample.
+// Keep the last acknowledged snapshot as the next baseline across Agent restarts.
+function trafficQueue(root, owner) {
+  const zlib = require('node:zlib');
+  const dir = path.join(root,'traffic',crypto.createHash('sha256').update(owner).digest('hex').slice(0,24));
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  const files=fs.readdirSync(dir).filter(f=>/^\d{16}\.gz$/.test(f)).sort();
+  const read=f=>JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dir,f))));
+  let last=files.length?read(files[files.length-1]):null;
+  let sending=false, acknowledged=null;
+  function discard() {
+    fs.unlinkSync(path.join(dir,files[0]));
+    files.shift();
+  }
+  function append(stats,reason) {
+    const prev=last?.stats;
+    const seq=Math.max(Date.now(),(last?.seq||0)+1);
+    const changed=prev?.destinations?.pid && stats.destinations?.pid && prev.destinations.pid!==stats.destinations.pid;
+    const delta={};
+    for (const k of ['in_bytes','out_bytes','backend_in_bytes','backend_out_bytes']) {
+      delta[k]=!prev?null:changed||stats[k]<prev[k]?stats[k]:stats[k]-prev[k];
+    }
+    const event={seq,ts:new Date().toISOString(),reason,stats,delta};
+    const name=String(seq).padStart(16,'0')+'.gz';
+    const file=path.join(dir,name);
+    const fd=fs.openSync(file+'.tmp','w',0o600);
+    try { fs.writeFileSync(fd,zlib.gzipSync(JSON.stringify(event))); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(file+'.tmp',file);
+    files.push(name);
+    last=event;
+    // Bound disk use on long outages, retaining the latest cumulative baseline.
+    while(files.length>11520) discard();
+    return event;
+  }
+  async function drain(send) {
+    if(sending) return;
+    sending=true;
+    try {
+      while(files.length) {
+        const name=files[0];
+        if(name===acknowledged) {
+          if(files.length===1) return;
+          discard();
+          continue;
+        }
+        const event=read(name);
+        const reply=await send(event);
+        if(reply?.ack!==event.seq) return;
+        acknowledged=name;
+      }
+    } finally { sending=false; }
+  }
+  return {append,drain};
+}
+
 if (require.main !== module) {
-  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6, traffic443 };
+  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6, traffic443, trafficQueue };
   return;
 }
 
@@ -383,7 +439,7 @@ function readConfig(cfgPath) {
 /** haproxy -c -f <file> 语法校验 */
 function checkSyntax(cfgPath) {
   try {
-    const out = execFileSync('haproxy', ['-c', '-f', cfgPath], { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = execFileSync('haproxy', ['-c', '-f', cfgPath], { encoding: 'utf8', timeout: 25000, stdio: ['ignore', 'pipe', 'pipe'] });
     return { ok: true, output: (out || '').trim() };
   } catch (e) {
     const msg = ((e.stdout || '') + (e.stderr || '')).trim();
@@ -642,6 +698,7 @@ async function register(opts) {
   const r = await request('POST', '/api/probe/register', payload);
   probeKey = (r && r.probe_key) || probeKey;
   state.probe_key = probeKey;
+  state.server_id = r.server_id || state.server_id;
   state.machine_id = payload.machine_id || '';
   state.host_ip = payload.host_ip || '';
   state.config_path = cfgPath;
@@ -1294,6 +1351,27 @@ async function selfUpdate() {
   }
 }
 
+let samples, sampleChain=Promise.resolve();
+function capture(reason) {
+  sampleChain=sampleChain.then(async()=>{
+    const config=readConfig(detectConfigPath());
+    if (!config.ok) return;
+    const source={};
+    const stats=collectStats(source,config.content);
+    if(!stats.ok) return;
+    if(/\btable hp_panel_dst443\b/.test(config.content)) {
+      try { stats.destinations=await readDestinationStats(source); }
+      catch { stats.destinations={status:'error'}; }
+    }
+    if(!samples) samples=trafficQueue(STATE_DIR,PANEL+'|'+(state.server_id||state.machine_id));
+    samples.append(stats,reason);
+    samples.drain(event=>request('POST','/api/probe/poll',{
+      probe_key:probeKey, heartbeat:true, sample:event
+    })).catch(e=>err('采样等待补报',e.message));
+  }).catch(e=>err('采样失败',e.message));
+  return sampleChain;
+}
+
 // ---------- 主循环 ----------
 let running = true;
 function shutdown(sig) {
@@ -1322,7 +1400,7 @@ async function main() {
       }
       process.exit(3);
     }
-    if (e.status && e.status >= 500) {
+    if (!probeKey && e.status && e.status >= 500) {
       err('面板暂时不可用，稍后重试。');
       process.exit(4);   // 可重试：由 systemd Restart=on-failure 限次重启
     }
@@ -1340,6 +1418,8 @@ async function main() {
     setTimeout(() => { selfUpdate().catch(e => err('自动更新异常: ' + e.message)); }, 30000).unref();
   }
 
+  capture('startup');
+  setInterval(()=>{ if(running) capture('interval'); },15000).unref();
   let tick = 0;
   let lastUpdateCheck = Date.now();
   while (running) {
@@ -1355,7 +1435,16 @@ async function main() {
       for (const t of list) {
         let payload = null;
         try {
-          const result = await handleTask(t);
+          const reload = t.kind==='reload' || (t.kind==='apply_config' && t.payload?.reload!==false);
+          if (reload) await capture('before-reload');
+          let result;
+          try { result = await handleTask(t); }
+          finally {
+            if(reload) {
+              await capture('after-reload');
+              setTimeout(()=>capture('reload-check'),2500).unref();
+            }
+          }
           payload = { probe_key: probeKey, status: 'ok', result };
         } catch (e) {
           err('任务失败: ' + t.kind + ' (' + t.id + '): ' + e.message);
@@ -1394,13 +1483,6 @@ async function main() {
         const cfgPath = detectConfigPath();
         const r = readConfig(cfgPath);
         const hash = r.ok ? crypto.createHash('sha256').update(r.content).digest('hex').slice(0, 16) : '';
-        let stats = null;
-        const source = {};
-        try { stats = collectStats(source, r.content); } catch (e) { stats = { ok: false, error: String(e && e.message || e) }; }
-        if (stats.ok && r.ok && /\btable hp_panel_dst443\b/.test(r.content)) {
-          try { stats.destinations = await readDestinationStats(source); }
-          catch { stats.destinations = { status:'error' }; }
-        }
         // 心跳带上本机 IP：IP 变化（换 IP / 重装 / 云厂商漂移）时面板能自动纠正
         let hostIpNow = '';
         try { hostIpNow = detectHostIp(); } catch { /* ignore */ }
@@ -1408,7 +1490,7 @@ async function main() {
         let hpInstalled = false, hpVersion = '';
         try { hpInstalled = haproxyInstalled(); hpVersion = haproxyVersion(); } catch { /* ignore */ }
         await request('POST', '/api/probe/poll', {
-          probe_key: probeKey, heartbeat: true, config_hash: hash, stats, host_ip: hostIpNow,
+          probe_key: probeKey, heartbeat: true, config_hash: hash, host_ip: hostIpNow,
           host_ipv6: detectHostIPv6(),
           haproxy_installed: hpInstalled, haproxy_version: hpVersion,
         }).catch(() => {});

@@ -272,6 +272,28 @@ CREATE TABLE IF NOT EXISTS backend443 (
 );
 CREATE INDEX IF NOT EXISTS idx_split443_day ON split443(day);
 CREATE INDEX IF NOT EXISTS idx_backend443_day ON backend443(day);`);
+db.exec(`CREATE TABLE IF NOT EXISTS traffic_cursor (
+  server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL, reason TEXT NOT NULL, sampled_at TEXT NOT NULL,
+  received_at TEXT NOT NULL, audit TEXT
+);`);
+for (const table of ['split443','backend443']) {
+  if (db.prepare('PRAGMA table_info('+table+')').all().some(c=>c.name==='group_id')) continue;
+  const backend=table==='backend443';
+  const fields=backend?'name TEXT NOT NULL,bytes INTEGER NOT NULL':'v4 INTEGER NOT NULL,v6 INTEGER NOT NULL,partial INTEGER NOT NULL';
+  const columns=backend?'name,bytes':'v4,v6,partial';
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`ALTER TABLE ${table} RENAME TO ${table}_legacy;
+      CREATE TABLE ${table} (server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+        group_id TEXT NOT NULL,day TEXT NOT NULL,${fields},PRIMARY KEY(server_id,group_id,day${backend?',name':''}));
+      INSERT INTO ${table} SELECT server_id,servers.group_id,day,${columns.replace('name','d.name')}
+        FROM ${table}_legacy d JOIN servers ON servers.id=d.server_id;
+      DROP TABLE ${table}_legacy;
+      CREATE INDEX idx_${table}_day ON ${table}(day);
+      COMMIT;`);
+  } catch(e) { db.exec('ROLLBACK'); throw e; }
+}
 ensureColumn('daily_stats','scope443','INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE TABLE IF NOT EXISTS daily_pre443 AS SELECT * FROM daily_stats WHERE 0');
 ensureColumn('servers', 'probe_key', "TEXT DEFAULT ''");
