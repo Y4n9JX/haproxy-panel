@@ -95,7 +95,7 @@ async function runAutoSync() {
     // 重新安排下一次（无论本次成功与否）：间隔 + 该组的稳定相位偏移，避免所有组同时打满
     const mins = groupIntervalMinutes(g);
     groupNextRun.set(g.id, nextRunAt(g.id, mins, nowTs));
-    const servers = db.prepare('SELECT COUNT(*) c FROM servers WHERE group_id = ? AND enabled = 1').get(g.id).c;
+    const servers = db.prepare('SELECT COUNT(*) c FROM servers WHERE group_id = ? AND enabled = 1 AND sync_enabled = 1').get(g.id).c;
     if (!servers) continue;
     try {
       const r = await sync.syncGroup(g.id, { skipUnchanged: true, reload: true });

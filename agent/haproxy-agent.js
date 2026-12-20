@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.15.0';
+const AGENT_VERSION = '1.16.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -172,8 +172,25 @@ function trafficQueue(root, owner) {
   const dir = path.join(root,'traffic',crypto.createHash('sha256').update(owner).digest('hex').slice(0,24));
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
   const files=fs.readdirSync(dir).filter(f=>/^\d{16}\.gz$/.test(f)).sort();
-  const read=f=>JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dir,f))));
-  let last=files.length?read(files[files.length-1]):null;
+  // 只有内容损坏才隔离文件。权限、磁盘等 I/O 错误保留原件等待重试。
+  function read(index) {
+    const name=files[index], file=path.join(dir,name);
+    const bytes=fs.readFileSync(file);
+    try {
+      const event=JSON.parse(zlib.gunzipSync(bytes));
+      if (!Number.isSafeInteger(event?.seq) || event.seq<=0 || event.seq!==Number(name.slice(0,16)) ||
+          !Number.isFinite(Date.parse(event.ts)) || !event.stats || typeof event.stats!=='object' ||
+          Array.isArray(event.stats) || event.stats.ok===false) throw Error('采样内容无效');
+      return event;
+    } catch(e) {
+      fs.renameSync(file,file+'.corrupt.'+Date.now());
+      files.splice(index,1);
+      console.error('[traffic] 已隔离损坏的采样文件',name,e.message);
+      return null;
+    }
+  }
+  let last=null;
+  while (files.length && !last) last=read(files.length-1);
   let sending=false, acknowledged=null;
   function discard() {
     fs.unlinkSync(path.join(dir,files[0]));
@@ -211,7 +228,8 @@ function trafficQueue(root, owner) {
           discard();
           continue;
         }
-        const event=read(name);
+        const event=read(0);
+        if (!event) continue;
         const reply=await send(event);
         if(reply?.ack!==event.seq) return;
         acknowledged=name;
@@ -222,7 +240,7 @@ function trafficQueue(root, owner) {
 }
 
 if (require.main !== module) {
-  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6, traffic443, trafficQueue };
+  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6, traffic443, trafficQueue, handleTask };
   return;
 }
 
@@ -459,51 +477,7 @@ function runCmd(cmd, timeoutMs) {
   });
 }
 
-/** 重载 haproxy：兼容 systemd / SysV init / OpenRC */
-async function reloadHaproxy(serviceName, customCmd) {
-  if (customCmd) {
-    const r = await runCmd(customCmd);
-    return { ok: r.ok, message: r.output || (r.ok ? '自定义 reload 命令执行成功' : '自定义 reload 命令执行失败') };
-  }
-  const svc = serviceName || 'haproxy';
-  // systemd
-  try {
-    const hasSystemd = await runCmd('command -v systemctl >/dev/null 2>&1 && systemctl cat ' + svc + ' >/dev/null 2>&1 && echo yes', 10000);
-    if (hasSystemd.ok && hasSystemd.output.includes('yes')) {
-      const r = await runCmd('systemctl reload ' + svc + ' 2>&1 || systemctl restart ' + svc + ' 2>&1');
-      return { ok: r.ok, message: r.output || ('systemctl reload ' + svc + ' 完成') };
-    }
-  } catch { /* ignore */ }
-  // SysV
-  try {
-    const hasInit = await runCmd('test -x /etc/init.d/' + svc + ' && echo yes', 5000);
-    if (hasInit.ok && hasInit.output.includes('yes')) {
-      const r = await runCmd('/etc/init.d/' + svc + ' reload 2>&1 || /etc/init.d/' + svc + ' restart 2>&1');
-      return { ok: r.ok, message: r.output || ('/etc/init.d/' + svc + ' reload 完成') };
-    }
-  } catch { /* ignore */ }
-  // OpenRC
-  try {
-    const hasRcm = await runCmd('command -v rc-service >/dev/null 2>&1 && echo yes', 5000);
-    if (hasRcm.ok && hasRcm.output.includes('yes')) {
-      const r = await runCmd('rc-service ' + svc + ' reload 2>&1 || rc-service ' + svc + ' restart 2>&1');
-      return { ok: r.ok, message: r.output || ('rc-service ' + svc + ' reload 完成') };
-    }
-  } catch { /* ignore */ }
-  // 兜底：直接发信号给 haproxy master
-  try {
-    const r = await runCmd("kill -USR2 \$(cat /var/run/haproxy.pid 2>/dev/null) 2>&1 && echo signaled", 10000);
-    if (r.ok && r.output.includes('signaled')) return { ok: true, message: '已向 haproxy master 进程发送 USR2 信号' };
-  } catch { /* ignore */ }
-  return { ok: false, message: '未找到可用的 reload 方式（systemd / init.d / rc-service 均不可用）' };
-}
-
-
-/**
- * 仅重载（graceful），不 restart。
- * 与 reloadHaproxy 的区别：reloadHaproxy 在 reload 失败时会退化成 restart（断连接），
- * 这里不允许退化，找不到 reload 能力就如实报错，由上层决定是否退回 USR2。
- */
+// 配置下发只允许平滑重载。失败时由调用方还原文件并报告错误。
 async function reloadHaproxyGraceful(serviceName, customCmd) {
   if (customCmd) {
     const r = await runCmd(customCmd);
@@ -1002,7 +976,12 @@ function collectStats(source = {}, config) {
 }
 
 // ---------- 任务执行 ----------
+function checkDeadline(task) {
+  if (task.deadline_at && !(Date.parse(task.deadline_at)>Date.now())) throw Error('任务已过期，已取消执行');
+}
+
 async function handleTask(task) {
+  checkDeadline(task);
   const kind = task.kind;
   const payload = task.payload || {};
   if (kind === 'read_config') {
@@ -1030,6 +1009,7 @@ async function handleTask(task) {
 
     // 1. 备份原配置
     const orig = readConfig(cfgPath);
+    if (!orig.ok && !/ENOENT/.test(orig.error)) throw Error('无法读取原配置，已停止同步。'+orig.error);
     let backedUp = false;
     if (orig.ok) {
       try {
@@ -1068,8 +1048,8 @@ async function handleTask(task) {
     const chk = checkSyntax(cfgPath);
     if (!chk.ok) {
       const rb = rollback();
-      const e = new Error('配置语法校验失败，已回滚。校验输出: ' + (chk.output || '').slice(0, 500));
-      e.rolledBack = true;
+      const e = new Error('配置语法校验失败。' + rb + '。校验输出: ' + (chk.output || '').slice(0, 500));
+      e.rolledBack = !rb.startsWith('回滚失败');
       e.rollbackMessage = rb;
       e.syntaxOutput = chk.output;
       throw e;
@@ -1078,12 +1058,16 @@ async function handleTask(task) {
     // 4. reload
     let reloadMsg = '未要求重载';
     if (payload.reload !== false) {
-      const rr = await reloadHaproxy(svc, payload.reload_cmd || '');
+      if (task.deadline_at && !(Date.parse(task.deadline_at)>Date.now())) {
+        const rb=rollback();
+        throw Object.assign(Error('任务已过期，取消重载。'+rb),{rolledBack:!rb.startsWith('回滚失败'),rollbackMessage:rb});
+      }
+      const rr = await reloadHaproxyGraceful(svc, payload.reload_cmd || '');
       reloadMsg = rr.message;
       if (!rr.ok) {
         const rb = rollback();
-        const e = new Error('reload 失败，已回滚。' + reloadMsg);
-        e.rolledBack = true;
+        const e = new Error('reload 失败。' + rb + '。' + reloadMsg);
+        e.rolledBack = !rb.startsWith('回滚失败');
         e.rollbackMessage = rb;
         e.syntaxOutput = chk.output;
         throw e;
@@ -1152,7 +1136,7 @@ async function handleTask(task) {
 
   if (kind === 'reload') {
     // 平滑重载（graceful reload）：不中断现有连接。
-    // payload.graceful=false 时退化为普通 restart（会断连接）。
+    // 只有明确允许平滑信号的请求才会使用 USR2 兜底。
     const svc = payload.service_name || detectServiceName();
     const graceful = payload.graceful !== false;
     let rr;
@@ -1160,6 +1144,7 @@ async function handleTask(task) {
       // 优先走 reload（systemctl reload / init.d reload / rc-service reload）
       rr = await reloadHaproxyGraceful(svc, payload.reload_cmd || '');
       if (!rr.ok) {
+        checkDeadline(task);
         // reload 不可用时，退回 USR2（haproxy 自身的平滑重载信号）
         const sig = await runCmd("kill -USR2 \$(cat /var/run/haproxy.pid 2>/dev/null) 2>&1 && echo signaled", 10000);
         if (sig.ok && sig.output.includes('signaled')) {
@@ -1169,7 +1154,7 @@ async function handleTask(task) {
         }
       }
     } else {
-      rr = await reloadHaproxy(svc, payload.reload_cmd || '');
+      rr = await reloadHaproxyGraceful(svc, payload.reload_cmd || '');
     }
     if (!rr.ok) throw new Error(rr.message || '重载失败');
     // 重载后确认服务仍在运行

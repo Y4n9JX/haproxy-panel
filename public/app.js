@@ -105,44 +105,64 @@ let dataRev = 0;
 let sseTimer = null;
 let sseEs = null;
 
-function applyData(d) {
-  if (!d || d.rev <= dataRev) return;
-  dataRev = d.rev;
-  loadAll().then(render).catch(() => {});
+let refreshing=false, refreshPending=false, fullRefresh=false;
+let lastRefresh=0;
+
+async function refreshLive(samplesOnly=false) {
+  if (!samplesOnly) fullRefresh=true;
+  refreshPending=true;
+  if (refreshing || document.hidden) return;
+  refreshing=true;
+  try {
+    while (refreshPending && !document.hidden) {
+      refreshPending=false;
+      const view=state.view;
+      if (fullRefresh) {
+        fullRefresh=false;
+        await loadAll();
+      } else {
+        state.servers=await apiGet('/api/servers');
+        if (view==='traffic') await loadDailyStatsQuiet(state.trafficDays);
+        if (state.view!==view) continue;
+      }
+      const root=$('#view-root');
+      const open=[...root.querySelectorAll('details')].map(d=>d.open);
+      const scroll=[...root.querySelectorAll('.table-wrap,[style*="overflow"]')].map(d=>d.scrollLeft);
+      render();
+      root.querySelectorAll('details').forEach((d,i)=>{ if(open[i]!==undefined) d.open=open[i]; });
+      root.querySelectorAll('.table-wrap,[style*="overflow"]').forEach((d,i)=>{ if(scroll[i]) d.scrollLeft=scroll[i]; });
+      lastRefresh=Date.now();
+    }
+  } catch { refreshPending=fullRefresh=true; }
+  finally { refreshing=false; }
 }
 
 function startDataPush() {
-  // 1) SSE 长连接：rev 一变立刻推送（秒级生效）
+  // 心跳全部停止时也需要重新计算离线状态，并覆盖断线重连期间错过的事件。
+  sseTimer=setInterval(()=>{
+    if (!document.hidden && (refreshPending || Date.now()-lastRefresh>=25000)) refreshLive();
+  }, 30000);
+  document.addEventListener('visibilitychange',()=>{ if (!document.hidden) refreshLive(); });
   try {
-    const es = new EventSource('/api/events/stream');
-    es.addEventListener('change', (ev) => {
-      try { applyData(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
+    const es = sseEs = new EventSource('/api/events/stream');
+    es.addEventListener('hello', ev=>{
+      dataRev=JSON.parse(ev.data).rev;
+      refreshLive();
     });
-    es.onerror = () => {
-      // readyState=CONNECTING(0)：浏览器会按 retry:5000 自动重连，不要关掉它
-      if (es.readyState === 0) return;
-      // 彻底断了（CLOSED）：关掉残尸，退回 30 秒轮询兜底
-      try { es.close(); } catch (e) { /* ignore */ }
-      sseEs = null;
-      if (!sseTimer) { sseTimer = setInterval(pollRev, 30000); pollRev(); }
-    };
-    sseEs = es;
-  } catch (e) {
-    // 浏览器不支持 EventSource：直接降级轮询
-    if (!sseTimer) { sseTimer = setInterval(pollRev, 30000); pollRev(); }
-  }
-}
-
-function pollRev() {
-  fetch('/api/events/poll?since=' + dataRev).then(r => r.json()).then(applyData).catch(() => {});
+    es.addEventListener('change', ev=>{
+      const d=JSON.parse(ev.data);
+      if (d.rev<=dataRev) return;
+      dataRev=d.rev;
+      if (d.reason!=='probe_sample') refreshLive();
+      else if (['servers','overview','traffic'].includes(state.view)) refreshLive(true);
+    });
+  } catch { /* 不支持 EventSource 时保留定时刷新 */ }
 }
 
 function stopDataPush() {
-  if (sseEs) { try { sseEs.close(); } catch (e) { /* ignore */ } sseEs = null; }
-  if (sseTimer) { clearInterval(sseTimer); sseTimer = null; }
+  if (sseEs) { sseEs.close(); sseEs=null; }
+  clearInterval(sseTimer);
 }
-
-
 
 /* ============ utils ============ */
 const $ = s => document.querySelector(s);
@@ -439,7 +459,7 @@ function serverRowHtml(s) {
   const checked = state.selected && state.selected.has(s.id) ? ' checked' : '';
   return `<tr>
       <td style="width:34px"><input type="checkbox" class="sel-box" ${checked} onchange="toggleSel('${s.id}')"></td>
-      <td><b class="link" title="点击重命名" onclick="renameServer('${s.id}')">${esc(s.name)}</b>${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
+      <td><b class="link" title="点击重命名" onclick="renameServer('${s.id}')">${esc(s.name)}</b>${s.sync_enabled===false? ' <span class="tag warn">不参与同步</span>':''}${s.enabled ? '' : ' <span class="tag">已禁用</span>'}</td>
       <td>${serverAddr(s)}</td>
       <td>${s.management_mode === 'ssh'
           ? (s.auth_type === 'password' ? '密码' : '<span class="mono">SSH 密钥</span>')
@@ -459,7 +479,7 @@ function serverRowHtml(s) {
         <button class="btn sm" onclick="showVersions('${s.id}')" title="查看/回滚历史配置版本">版本</button>
         <button class="btn sm" onclick="reloadServer('${s.id}')" title="平滑重载 haproxy，不断开现有连接">重载</button>
         <button class="btn sm" onclick="haproxyMenu('${s.id}')" title="安装或卸载本机的 haproxy">HAProxy</button>
-        <button class="btn sm primary" onclick="syncServer('${s.id}')">同步</button>
+        <button class="btn sm primary" ${s.sync_enabled===false?'disabled':''} onclick="syncServer('${s.id}')">同步</button>
         <button class="btn sm" onclick="editServer('${s.id}')">编辑</button>
         <button class="btn sm danger" onclick="delServer('${s.id}')">删除</button>
       </td></tr>`;
@@ -1097,6 +1117,8 @@ window.editServer = function (id) {
       <div class="field"><label>分组 *</label><select id="s-group">${opts || '<option value="">请先创建分组</option>'}</select></div>
       <div class="field"><label>名称 *</label><input id="s-name" value="${esc(s?.name || '')}" placeholder="lb-hk-01"></div>
     </div>
+    <label><input type="checkbox" id="s-sync" ${s?.sync_enabled===false?'':'checked'}> 参与配置同步和分组重载</label>
+    <div class="hint">关闭后保留监控，禁止同步和版本回滚。单独重载仍可手动执行。</div>
     <div id="s-ssh-block" class="grid2" ${mode === 'ssh' ? '' : 'style="display:none"'}>
       <div class="field"><label>主机 *</label><input id="s-host" value="${esc(s?.host || '')}" placeholder="10.0.0.11 或 hk1.example.com"></div>
       <div class="field"><label>SSH 端口</label><input id="s-port" type="number" value="${s?.ssh_port || 22}"></div>
@@ -1287,6 +1309,7 @@ window.editServer = function (id) {
     const payload = {
       group_id, name, host, username,
       management_mode: mode,
+      sync_enabled: m.querySelector('#s-sync').checked,
       ssh_port: Number(m.querySelector('#s-port').value) || 22,
       auth_type: m.querySelector('#s-auth').value,
       key_path: m.querySelector('#s-key').value.trim(),
@@ -1474,7 +1497,7 @@ window.reloadServer = async function (id) {
 
 window.reloadGroup = async function (id) {
   const g = state.groups.find(x => x.id === id);
-  const n = g ? state.servers.filter(s => s.group_id === id && s.enabled).length : 0;
+  const n = g ? state.servers.filter(s => s.group_id === id && s.enabled && s.sync_enabled).length : 0;
   if (!n) return toast('该组没有启用的服务器', 'err');
   if (!confirm('确认对本组 ' + n + ' 台服务器执行平滑重载？\n\n平滑重载不会断开现有连接。')) return;
   toast('正在重载本组 ' + n + ' 台 …');
@@ -1546,14 +1569,15 @@ window.diffServer = async function (id) {
       <div class="field"><label>新增</label>${add}</div>
       <div class="field"><label>删除</label>${del}</div>
       ${r.syntaxOutput ? `<div class="field"><label>远端语法检查输出</label><pre class="config">${esc(r.syntaxOutput)}</pre></div>` : ''}
-    `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="syncServer('${id}')">立即同步</button>`);
+    `, `<button class="btn" data-close>关闭</button><button class="btn primary" ${state.servers.find(x=>x.id===id)?.sync_enabled===false?'disabled':''} onclick="syncServer('${id}')">立即同步</button>`);
   } catch (e) { toast(e.message, 'err'); }
 };
 
 window.syncServer = async function (id) {
   try {
     const r = await apiPost('/api/servers/' + id + '/sync', {});
-    if (r.ok) toast('同步成功：' + (r.reloadMsg || ''), 'ok');
+    if (r.skipped) toast(r.message || '配置没有变化，已跳过写入和重载');
+    else if (r.ok) toast('同步成功：' + (r.reloadMsg || ''), 'ok');
     else toast('同步失败：' + (r.error || ''), 'err');
     await loadAll(); render();
   } catch (e) { toast(e.message, 'err'); }
@@ -1748,7 +1772,7 @@ document.querySelectorAll('.tab').forEach(t => {
 });
 
 $('#btn-sync-all').onclick = async () => {
-  if (!confirm('同步所有已启用的服务器？此操作会改写远端 haproxy.cfg 并 reload。')) return;
+  if (!confirm('同步所有已启用且参与同步的服务器？仅在配置变化时写入并平滑重载。')) return;
   toast('正在全量同步…');
   try {
     const r = await apiPost('/api/sync-all', {});
@@ -1925,10 +1949,10 @@ window.changeMyPassword = function () {
   try {
     const me = await apiGet('/api/auth/me');
     state.user = me.user;
-    startDataPush();
     document.body.classList.remove('logged-out');
     await loadAll();
     render();
+    startDataPush();
     updateTopbar();
   } catch (e) {
     if (e.status === 401) { showLogin(); return; }

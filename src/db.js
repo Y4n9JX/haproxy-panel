@@ -334,6 +334,9 @@ ensureColumn('servers', 'machine_id', "TEXT DEFAULT ''");
 ensureColumn('servers', 'auto_managed', 'INTEGER DEFAULT 0');
 ensureColumn('servers', 'stats_json', "TEXT DEFAULT ''");
 ensureColumn('servers', 'stats_at', 'TEXT');
+ensureColumn('servers', 'ip_baseline', 'TEXT');
+ensureColumn('servers', 'sync_enabled', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('probe_tasks', 'deadline_at', 'TEXT');
 ensureColumn('servers', 'haproxy_installed', 'INTEGER DEFAULT 0');
 ensureColumn('servers', 'haproxy_version', "TEXT DEFAULT ''");
 ensureColumn('groups', 'template_id', "TEXT DEFAULT ''");
@@ -509,12 +512,13 @@ function isProbeOnline(row) {
 
 function rowToServer(r) {
   // probe_key 是探针凭据，任何情况下都不外泄
-  const { password_enc, probe_key, last_config, ...rest } = r;
+  const { password_enc, probe_key, last_config, ip_baseline, ...rest } = r;
   return {
     ...rest,
     management_mode: r.management_mode === 'ssh' ? 'ssh' : 'probe',
     vars: parseJson(r.vars, {}),
     enabled: !!r.enabled,
+    sync_enabled: !!r.sync_enabled,
     has_password: !!password_enc,
     probe_installed: !!probe_key,
     agent_info: parseJson(r.agent_info, {}),

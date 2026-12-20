@@ -285,6 +285,12 @@ function listInstallTokens(serverId) {
 function createTask(serverId, kind, payload = {}) {
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
   if (!s) throw new Error('server not found');
+  if (!s.sync_enabled && ['apply_config','ensure_haproxy'].includes(kind)) throw Error('该服务器已关闭配置同步');
+  cleanupStaleTasks();
+  if (!['read_config','probe_status'].includes(kind) &&
+      db.prepare("SELECT 1 FROM probe_tasks WHERE server_id=? AND status IN ('pending','running') AND kind NOT IN ('read_config','probe_status')").get(serverId)) {
+    throw Error('该服务器已有操作在等待或执行，请勿重复提交');
+  }
   const id = uid();
   db.prepare(`INSERT INTO probe_tasks (id,server_id,server_name,group_id,kind,payload,status,created_at,updated_at)
               VALUES (?,?,?,?,?,?,'pending',?,?)`)
@@ -297,13 +303,14 @@ function createTask(serverId, kind, payload = {}) {
  * 与具体服务器无关，任何一次 agent 轮询或面板侧调用都会触发。
  */
 function cleanupStaleTasks() {
-  const stale = db.prepare("SELECT * FROM probe_tasks WHERE status IN ('pending','running') AND created_at < ?")
-    .all(new Date(Date.now() - TASK_TIMEOUT_MS).toISOString());
-  for (const t of stale) {
-    db.prepare("UPDATE probe_tasks SET status = 'timeout', error = ?, updated_at = ? WHERE id = ?")
-      .run('任务超时未回传', now(), t.id);
-  }
-  return stale.length;
+  // 已领取的任务可能正在执行。等待回执期间保留互斥，防止重复写入。
+  const cutoff = new Date(Date.now()-TASK_TIMEOUT_MS).toISOString();
+  return db.prepare(`UPDATE probe_tasks SET status='timeout',updated_at=?,
+    error=CASE WHEN status='pending' THEN '任务已超时，未下发' ELSE '任务已领取但未回传，请核实执行结果' END
+    WHERE status IN ('pending','running') AND (
+      (deadline_at IS NULL AND created_at<=?) OR
+      (status='pending' AND deadline_at<=?) OR (status='running' AND deadline_at<=?))`)
+    .run(now(),cutoff,now(),cutoff).changes;
 }
 
 /**
@@ -334,8 +341,8 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remot
   // 会堆积大量僵尸 pending/running 任务，这里改成全局清理。
   cleanupStaleTasks();
 
-  const tasks = heartbeatOnly ? [] : db.prepare("SELECT * FROM probe_tasks WHERE server_id = ? AND status = 'pending' ORDER BY created_at LIMIT 5")
-    .all(serverId);
+  const tasks = heartbeatOnly ? [] : db.prepare("SELECT * FROM probe_tasks WHERE server_id = ? AND status = 'pending' AND (deadline_at IS NULL OR deadline_at>?) ORDER BY created_at LIMIT 1")
+    .all(serverId,now());
 
   // 标记为已领取
   for (const t of tasks) {
@@ -402,6 +409,7 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remot
   return tasks.map(t => ({
     id: t.id,
     kind: t.kind,
+    deadline_at: t.deadline_at || new Date(Date.parse(t.created_at)+TASK_TIMEOUT_MS).toISOString(),
     payload: parseJson(t.payload, {}),
   }));
 }
@@ -409,7 +417,9 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remot
 // Compare matching directions over the same interval and process generation.
 function compareTraffic(previous,stats,window,ts,priorTs) {
   const reset={status:'waiting',samples:0,front:0,back:0,errors:0};
-  if (!previous || !priorTs || Date.parse(ts)-Date.parse(priorTs)>60000 ||
+  const {valid}=require('./ip-traffic');
+  if (!valid(stats.destinations) || stats.destinations.status!=='ok') return {...reset,status:'incomplete'};
+  if (!valid(previous?.destinations) || previous.destinations.status!=='ok' || !priorTs || Date.parse(ts)-Date.parse(priorTs)>60000 ||
       [previous,stats].some(x=>x.entrance_status!=='exact'||x.backend_status!=='exact') ||
       previous.destinations?.pid!==stats.destinations?.pid ||
       previous.frontend_name!==stats.frontend_name ||
@@ -435,7 +445,7 @@ function saveStats(serverId, stats, sample=null) {
   const daily = require('./daily');
   if (!sample && !stats.destinations && daily.missing({srv_total:num(stats.srv_total),in_bytes:num(stats.in_bytes),out_bytes:num(stats.out_bytes),
     be_in_bytes:num(stats.backend_in_bytes),be_out_bytes:num(stats.backend_out_bytes),sessions:num(stats.sessions)})) return null;
-  const srv = db.prepare('SELECT id, group_id, stats_json, stats_at FROM servers WHERE id = ?').get(serverId);
+  const srv = db.prepare('SELECT id, group_id, stats_json, stats_at, ip_baseline FROM servers WHERE id = ?').get(serverId);
   if (!srv) return null;
   const ts = sample ? new Date(sample.ts).toISOString() : now();
   db.exec('BEGIN IMMEDIATE');
@@ -445,7 +455,15 @@ function saveStats(serverId, stats, sample=null) {
       ORDER BY id DESC LIMIT 1`).get(serverId);
     const traffic = require('./ip-traffic');
     const prior = parseJson(srv.stats_json,null);
-    if (traffic.valid(stats.destinations)) stats.destinations.baseline_ready=traffic.valid(prior?.destinations);
+    // 最新样本照实展示，独立保存最后一次有效的 IP 计数和时间，兼容升级前的样本。
+    const baseline=parseJson(srv.ip_baseline,null) || {destinations:prior?.destinations,ts:srv.stats_at};
+    if (traffic.valid(stats.destinations)) {
+      stats.destinations.baseline_ready=!!traffic.valid(baseline.destinations);
+      db.prepare('UPDATE servers SET ip_baseline=? WHERE id=?')
+        .run(JSON.stringify({destinations:stats.destinations,ts}),serverId);
+    } else if (!srv.ip_baseline && traffic.valid(baseline.destinations)) {
+      db.prepare('UPDATE servers SET ip_baseline=? WHERE id=?').run(JSON.stringify(baseline),serverId);
+    }
     db.prepare('UPDATE servers SET stats_json = ?, stats_at = ? WHERE id = ?').run(JSON.stringify(stats), ts, serverId);
     const inb = num(stats.in_bytes);
     const outb = num(stats.out_bytes);
@@ -475,7 +493,7 @@ function saveStats(serverId, stats, sample=null) {
     } else if (!previous?.backend_status) {
       daily.record(db,row,changed?null:prev);
     }
-    traffic.record(db,srv,stats.destinations,ts);
+    traffic.record(db,{...srv,stats_at:baseline.ts},stats.destinations,ts,baseline.destinations);
     traffic.recordBackends(db,serverId,stats,previous,ts,srv.group_id);
     if(sample) {
       const check=compareTraffic(previous,stats,parseJson(cursor?.audit,null),ts,srv.stats_at);
@@ -519,16 +537,13 @@ function getStats(serverId, limit) {
 function completeTask(taskId, { status, result, error }) {
   const t = db.prepare('SELECT * FROM probe_tasks WHERE id = ?').get(taskId);
   if (!t) return null;
+  if (t.status !== 'running') return t;
   const st = ['ok', 'error', 'skipped'].includes(status) ? status : 'error';
   db.prepare('UPDATE probe_tasks SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ?')
     .run(st, JSON.stringify(result || {}), error || '', now(), taskId);
 
-  // 兼容性错误（agent 版本过旧、任务类型不认识）不代表服务器异常，不污染 last_status
-  const compatError = /未知任务类型|unknown task type/i.test(String(error || ''));
-  if (st === 'error' && !compatError) {
-    db.prepare('UPDATE servers SET last_status = ?, updated_at = ? WHERE id = ?').run('error', now(), t.server_id);
-  } else if (st === 'ok') {
-    db.prepare('UPDATE servers SET last_status = ?, updated_at = ? WHERE id = ?').run('ok', now(), t.server_id);
+  if (t.kind==='apply_config' && st!=='skipped') {
+    db.prepare('UPDATE servers SET last_status = ?, updated_at = ? WHERE id = ?').run(st, now(), t.server_id);
   }
   return db.prepare('SELECT * FROM probe_tasks WHERE id = ?').get(taskId);
 }
@@ -539,16 +554,21 @@ function getTask(taskId) {
   return { ...t, payload: parseJson(t.payload, {}), result: parseJson(t.result, {}) };
 }
 
-/** 等待任务结束（中心侧轮询，超时返回 null） */
+// 在首次让出事件循环前持久化各类任务自己的等待期限，重启后仍生效。
 async function waitTask(taskId, timeoutMs = TASK_TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const t = getTask(taskId);
-    if (!t) return null;
-    if (['ok', 'error', 'skipped', 'timeout'].includes(t.status)) return t;
-    await new Promise(r => setTimeout(r, 700));
+  const initial=getTask(taskId);
+  if (!initial) return null;
+  const deadline=Math.min(Date.parse(initial.created_at)+timeoutMs, Date.parse(initial.deadline_at)||Infinity);
+  db.prepare("UPDATE probe_tasks SET deadline_at=? WHERE id=? AND status IN ('pending','running')")
+    .run(new Date(deadline).toISOString(),taskId);
+  for (;;) {
+    const remaining=deadline-Date.now();
+    if (remaining<=0) cleanupStaleTasks();
+    const t=getTask(taskId);
+    if (!t || !['pending','running'].includes(t.status)) return t;
+    if (remaining<=0) return {...t,error:'任务已领取，等待回执超时，执行结果待确认，请勿重复操作'};
+    await new Promise(r=>setTimeout(r,Math.min(700,remaining)));
   }
-  return getTask(taskId);
 }
 
 /**

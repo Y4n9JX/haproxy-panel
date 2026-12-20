@@ -137,7 +137,7 @@ function flowDays(flow={}) {
       ${['v4','v6',''].map(f=>cell(d&&entranceFlow([d],f))).join('')}${cell(totals.get(day))}</tr>`}).join('')}</tbody></table></div>`:'<div class="empty">等待采样</div>'}</div>`;
 }
 function trafficChecks(checks=[]) {
-  const labels={waiting:'等待采样',warn:'差异较大',ok:'正常',stale:'采样过期'};
+  const labels={incomplete:'IP 采样不完整',waiting:'等待采样',warn:'差异较大',ok:'正常',stale:'采样过期'};
   const rows=checks.map(r=>{
     const a=r.audit||{};
     const status=Date.now()-Date.parse(r.sampled_at)>60000?'stale':a.status||'waiting';
@@ -147,7 +147,7 @@ function trafficChecks(checks=[]) {
   const ok=rows.filter(r=>r.status==='ok').length;
   const groups=new Map(state.groups.map(g=>[g.id,g.name]));
   return `<details class="panel" ${warn?'open':''}>
-    <summary style="cursor:pointer">前后端流量核对 · 正常 ${ok} 台 · <span style="color:${warn?'#e6a23c':'inherit'}">差异较大 ${warn} 台</span> · 等待或过期 ${rows.length-ok-warn} 台</summary>
+    <summary style="cursor:pointer">前后端流量核对 · 正常 ${ok} 台 · <span style="color:${warn?'#e6a23c':'inherit'}">差异较大 ${warn} 台</span> · 待核对 ${rows.length-ok-warn} 台</summary>
     <p class="hint">最近 4 个采样间隔，分别核对上传与下载。两个方向的差额合计达到 1 MiB 且超过 5% 时提示。重载后重新采样。</p>
     <div style="overflow:auto"><table><thead><tr><th>分组</th><th>服务器</th><th>状态</th><th>差额</th><th>差异率</th><th>最近采样</th></tr></thead>
     <tbody>${rows.map(({name,group_id,status,a,sampled_at})=>{
@@ -377,15 +377,18 @@ window.batchHap = async function (action) {
 };
 window.batchAction = async function (action) {
   if (action === 'delete' && !confirm(`确定删除选中的 ${state.selected.size} 台服务器？此操作不可恢复。`)) return;
-  if (action === 'sync' && !confirm(`同步选中的 ${state.selected.size} 台服务器？会改写远端 haproxy.cfg 并 reload。`)) return;
+  if (action === 'sync' && !confirm(`同步选中的 ${state.selected.size} 台服务器？已关闭同步或配置无变化的服务器将跳过。`)) return;
   if (action === 'reload' && !confirm(`对选中的 ${state.selected.size} 台服务器执行平滑重载？现有连接不会中断。`)) return;
   document.querySelector('#b-result').textContent = '执行中…';
   try {
     const r = await apiPost('/api/servers/batch', { ids: [...state.selected], action });
     const okc = (r.results || []).filter(x => x.ok).length;
     const total = r.total ?? r.count ?? (r.results || []).length;
-    document.querySelector('#b-result').textContent = `完成 ${okc}/${total}`;
-    toast(`批量操作完成：成功 ${okc}/${total}`, okc === total ? 'ok' : 'err');
+    const skipped=(r.results||[]).filter(x=>x.skipped).length;
+    const message=skipped ? `完成 ${okc-skipped} 台，跳过 ${skipped} 台，失败 ${total-okc} 台` : `完成 ${okc}/${total}`;
+    const result=document.querySelector('#b-result');
+    if (result) result.textContent=message;
+    toast(message, okc === total ? 'ok' : 'err');
     if (action === 'delete') state.selected.clear();
     await loadAll(); render();
   } catch (e) {

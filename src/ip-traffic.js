@@ -52,12 +52,18 @@ function instrument(content) {
 }
 
 function valid(d) {
-  return d && ['ok','full'].includes(d.status) && Array.isArray(d.rows) && d.rows.length<=4096;
+  if (!d || !['ok','full'].includes(d.status) || !Array.isArray(d.rows) || d.rows.length>4096) return false;
+  const seen=new Set();
+  for (const row of d.rows) {
+    if (!row || !isIP(row.ip) || seen.has(row.ip) ||
+        ![row.in_bytes,row.out_bytes].every(v=>Number.isSafeInteger(v) && v>=0)) return false;
+    seen.add(row.ip);
+  }
+  return true;
 }
-function record(db, server, data, ts) {
+function record(db, server, data, ts, prev) {
   if (!valid(data)) return;
-  let prev;
-  try { prev = JSON.parse(server.stats_json || '{}')?.destinations; } catch { /* first baseline */ }
+  if (prev===undefined) try { prev = JSON.parse(server.stats_json || '{}')?.destinations; } catch { /* first baseline */ }
   const before = new Map(valid(prev) && prev.pid===data.pid ? prev.rows.filter(r=>r && isIP(r.ip)).map(r=>[r.ip,r]) : []);
   const hasBaseline = valid(prev);
   const insert = db.prepare(`INSERT INTO ip_traffic_daily(server_id,day,ip,family,in_bytes,out_bytes,updated_at)
@@ -77,7 +83,7 @@ function record(db, server, data, ts) {
     insert.run(server.id,dayOf(ts),row.ip,family,upload,download,ts);
   }
   if (hasBaseline) {
-    const gap = !server.stats_at || Date.parse(ts)-Date.parse(server.stats_at)>600000;
+    const gap = !server.stats_at || (dayOf(ts)!==dayOf(server.stats_at) && Date.parse(ts)-Date.parse(server.stats_at)>25000) || Date.parse(ts)-Date.parse(server.stats_at)>600000;
     db.prepare(`INSERT INTO split443(server_id,group_id,day,v4,v6,v4_down,v6_down,partial) VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(server_id,group_id,day) DO UPDATE SET v4=v4+excluded.v4,v6=v6+excluded.v6,
       v4_down=v4_down+excluded.v4_down,v6_down=v6_down+excluded.v6_down,partial=max(partial,excluded.partial)`)

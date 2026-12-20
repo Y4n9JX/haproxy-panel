@@ -82,11 +82,21 @@ function notifyChange(reason) {
   return dataRevision;
 }
 
+// 多台 Agent 同时补报时，只通知浏览器刷新一次。
+let sampleNotice;
+function notifySamples() {
+  if (sampleNotice) return;
+  sampleNotice=setTimeout(()=>{
+    sampleNotice=null;
+    notifyChange('probe_sample');
+  },2000);
+}
+
 function broadcastSse() {
   const payload = 'event: change\n' +
     'data: ' + JSON.stringify({ rev: dataRevision, reason: lastChangeReason, at: lastChangeAt }) + '\n\n';
-  for (const c of Array.from(sseClients.values())) {
-    try { c.res.write(payload); } catch { sseClients.delete(c); }
+  for (const [req,res] of sseClients) {
+    try { res.write(payload); } catch { sseClients.delete(req); }
   }
 }
 function checkAuth(req, url) {
@@ -213,13 +223,15 @@ route('POST', '/api/probe/poll', async (req, res) => {
   if (!server) return json(res, 401, { error: '探针凭据无效' });
   // 心跳携带的 host_ip 用于 IP 自动纠正（换 IP / 云厂商漂移）
   const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version, clientIp(req), b.heartbeat === true, b.host_ipv6);
+  if (!probe.isProbeOnline(server)) notifySamples();
   if(b.heartbeat===true && b.sample) {
     const saved=probe.saveStats(server.id,b.sample.stats,b.sample);
+    if (saved && !saved.duplicate) notifySamples();
     return json(res,200,{ok:true,ack:saved?b.sample.seq:null,tasks:[]});
   }
   // Legacy agents
   if (b.stats && typeof b.stats === 'object') {
-    try { probe.saveStats(server.id, b.stats); } catch (e) { console.error('[stats]',e.message); }
+    try { if (probe.saveStats(server.id, b.stats)) notifySamples(); } catch (e) { console.error('[stats]',e.message); }
   }
   json(res, 200, { ok: true, server_id: server.id, tasks });
 });
@@ -514,7 +526,7 @@ route('GET', '/api/events/stream', (req, res, p, url) => {
   sseClients.set(req, res);
   const keep = setInterval(() => { try { res.write(': ping\n\n'); } catch { clearInterval(keep); sseClients.delete(req); } }, 25000);
   const drop = () => { clearInterval(keep); sseClients.delete(req); try { res.end(); } catch { /* ignore */ } };
-  req.on('close', drop);
+  res.on('close', drop);
   req.on('error', drop);
 });
 
@@ -623,12 +635,12 @@ route('POST', '/api/servers', async (req, res) => {
   }
 
   const id = uid();
-  db.prepare(`INSERT INTO servers (id,group_id,name,host,ssh_port,username,auth_type,key_path,password_enc,config_path,service_name,reload_cmd,check_cmd,vars,extra_config,enabled,management_mode,created_at,updated_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+  db.prepare(`INSERT INTO servers (id,group_id,name,host,ssh_port,username,auth_type,key_path,password_enc,config_path,service_name,reload_cmd,check_cmd,vars,extra_config,enabled,sync_enabled,management_mode,created_at,updated_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(id, b.group_id, b.name, b.host || '', b.ssh_port || 22, b.username || '', b.auth_type || 'key',
       b.key_path || '', mode === 'ssh' ? encryptSecret(b.password || '') : '', b.config_path || '/etc/haproxy/haproxy.cfg',
       b.service_name || 'haproxy', b.reload_cmd || '', b.check_cmd || '', JSON.stringify(b.vars || {}),
-      b.extra_config || '', b.enabled === false ? 0 : 1, mode, now(), now());
+      b.extra_config || '', b.enabled === false ? 0 : 1, b.sync_enabled === false ? 0 : 1, mode, now(), now());
 
   const out = rowToServer(db.prepare('SELECT * FROM servers WHERE id = ?').get(id));
 
@@ -690,14 +702,18 @@ route('PUT', '/api/servers/:id', async (req, res, p) => {
   }
   const newMode = b.management_mode === 'ssh' ? 'ssh' : (b.management_mode === 'probe' ? 'probe' : s.management_mode);
   db.prepare(`UPDATE servers SET group_id=?,name=?,host=?,ssh_port=?,username=?,auth_type=?,key_path=?,password_enc=?,
-              config_path=?,service_name=?,reload_cmd=?,check_cmd=?,vars=?,extra_config=?,enabled=?,management_mode=?,updated_at=? WHERE id=?`)
+              config_path=?,service_name=?,reload_cmd=?,check_cmd=?,vars=?,extra_config=?,enabled=?,sync_enabled=?,management_mode=?,updated_at=? WHERE id=?`)
     .run(b.group_id ?? s.group_id, b.name ?? s.name, b.host ?? s.host, b.ssh_port ?? s.ssh_port,
       b.username ?? s.username, b.auth_type ?? s.auth_type, b.key_path ?? s.key_path,
       b.password !== undefined ? encryptSecret(b.password) : s.password_enc,
       b.config_path ?? s.config_path, b.service_name ?? s.service_name, b.reload_cmd ?? s.reload_cmd,
       b.check_cmd ?? s.check_cmd, b.vars !== undefined ? JSON.stringify(b.vars) : s.vars,
       b.extra_config ?? s.extra_config, b.enabled !== undefined ? (b.enabled ? 1 : 0) : s.enabled,
-      newMode, now(), p.id);
+      b.sync_enabled === undefined ? s.sync_enabled : Number(!!b.sync_enabled), newMode, now(), p.id);
+  if (b.sync_enabled === false) {
+    db.prepare(`UPDATE probe_tasks SET status='skipped',error='已关闭配置同步',updated_at=?
+      WHERE server_id=? AND status='pending' AND kind IN ('ensure_haproxy','apply_config')`).run(now(),p.id);
+  }
 
   // 探针模式下不保存 SSH 凭据
   if (newMode === 'probe') {
@@ -995,7 +1011,7 @@ route('POST', '/api/groups/:id/reload', async (req, res, p) => {
   if (!g) return json(res, 404, { error: 'not found' });
   const b = await readBody(req).catch(() => ({}));
   const graceful = b.graceful !== false;
-  const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? AND enabled = 1 ORDER BY name').all(p.id);
+  const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? AND enabled = 1 AND sync_enabled = 1 ORDER BY name').all(p.id);
   const results = [];
   for (const s of servers) {
     try {
@@ -1114,6 +1130,7 @@ route('POST', '/api/servers/:id/versions/:vid/rollback', async (req, res, p) => 
   if (!v) return json(res, 404, { error: 'not found' });
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
   if (!s) return json(res, 404, { error: 'server not found' });
+  if (!s.sync_enabled) return json(res,409,{error:'该服务器已关闭配置同步'});
   try {
     const before = await sync.probeReadConfig(s,Number(process.env.PROBE_READ_TIMEOUT_MS || 20000),true);
     versions.saveVersion(s.id,before.content,{source:'before-rollback',message:'回滚前的远端配置'});

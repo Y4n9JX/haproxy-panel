@@ -322,13 +322,6 @@ async function probeSyncServer(server, group, opts = {}) {
   const rendered = renderConfig(group, server);
   const local = rendered.content;
   const dryRun = !!opts.dryRun;
-  // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）。
-  // 与 SSH 模式保持一致：默认开启，ensureHaproxy===false 时跳过。
-  let ensureMsg = '';
-  if (!dryRun && opts.ensureHaproxy !== false) {
-    ensureMsg = await probeEnsureHaproxy(server, { groupName: group?.name });
-  }
-
   const rr = await probeReadConfig(server, Number(process.env.PROBE_READ_TIMEOUT_MS || 20000), !dryRun);
   const remote = rr.content;
   const diff = diffSummary(remote || '', local);
@@ -343,12 +336,19 @@ async function probeSyncServer(server, group, opts = {}) {
     return { ok: true, dryRun: true, identical: normalize(remote)===normalize(local), diff, localContent: local, remoteContent: remote, mode: 'probe' };
   }
 
-  if (opts.skipUnchanged && normalize(remote || '') === normalize(local)) {
+  if (opts.skipUnchanged !== false && remote !== null && normalize(remote || '') === normalize(local)) {
     logSync({
       serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
       action: 'sync', status: 'skipped', message: '配置无变化，跳过', changes: diff,
     });
     return { ok: true, skipped: true, diff, mode: 'probe' };
+  }
+
+  // 同步前确保目标机已安装 haproxy（没有则由 agent 安装发行版最新版）。
+  // 与 SSH 模式保持一致：默认开启，ensureHaproxy===false 时跳过。
+  let ensureMsg = '';
+  if (!dryRun && opts.ensureHaproxy !== false) {
+    ensureMsg = await probeEnsureHaproxy(server, { groupName: group?.name });
   }
 
   versions.saveVersion(server.id,remote,{source:'before-sync',message:'同步前的远端配置'});
@@ -427,11 +427,52 @@ async function checkRemote(serverId, opts = {}) {
 async function syncServer(serverId, opts = {}) {
   const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
   if (!server) throw new Error('server not found');
+  if (!opts.dryRun && !server.sync_enabled) {
+    return {ok:true,skipped:true,message:'该服务器已关闭配置同步'};
+  }
+  try {
+    const result = await syncTarget(server, opts);
+    if (!opts.dryRun && !result.ok) markSyncFailed(serverId);
+    return result;
+  } catch (e) {
+    if (!opts.dryRun) markSyncFailed(serverId);
+    throw e;
+  }
+}
+
+function markSyncFailed(serverId) {
+  db.prepare("UPDATE servers SET last_status='error',updated_at=? WHERE id=?").run(now(),serverId);
+}
+
+async function syncTarget(server,opts) {
   const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(server.group_id);
   if (modeOf(server) === 'probe') return probeSyncServer(server, group, opts);
   const rendered = renderConfig(group, server);
   const local = rendered.content;
   const dryRun = !!opts.dryRun;
+
+  const read = await ssh.sshReadFileResult(server, server.config_path);
+  if (!read.ok && (dryRun || read.kind!=='not_found')) throw new Error(read.error || '读取配置失败');
+  const remote = read.ok ? read.content : null;
+  const diff = diffSummary(remote || '', local);
+
+  if (dryRun) {
+    logSync({
+      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
+      action: 'dry-run', status: 'ok',
+      message: `预览：新增 ${diff.added.length} 行 / 删除 ${diff.removed.length} 行`,
+      changes: diff,
+    });
+    return { ok: true, dryRun: true, identical: normalize(remote)===normalize(local), diff, localContent: local, remoteContent: remote };
+  }
+
+  if (opts.skipUnchanged !== false && remote !== null && normalize(remote || '') === normalize(local)) {
+    logSync({
+      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
+      action: 'sync', status: 'skipped', message: '配置无变化，跳过', changes: diff,
+    });
+    return { ok: true, skipped: true, diff };
+  }
 
   // 同步前确保目标机已安装 haproxy（没有则安装发行版最新版）
   let ensureMsg = '';
@@ -452,29 +493,9 @@ async function syncServer(serverId, opts = {}) {
     });
   }
 
-  const read = await ssh.sshReadFileResult(server, server.config_path);
-  if (!read.ok && (dryRun || read.kind!=='not_found')) throw new Error(read.error || '读取配置失败');
-  const remote = read.ok ? read.content : null;
-  const diff = diffSummary(remote || '', local);
-
-  if (dryRun) {
-    logSync({
-      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
-      action: 'dry-run', status: 'ok',
-      message: `预览：新增 ${diff.added.length} 行 / 删除 ${diff.removed.length} 行`,
-      changes: diff,
-    });
-    return { ok: true, dryRun: true, identical: normalize(remote)===normalize(local), diff, localContent: local, remoteContent: remote };
+  if (!db.prepare('SELECT sync_enabled FROM servers WHERE id=?').get(server.id)?.sync_enabled) {
+    return {ok:true,skipped:true,message:'该服务器已关闭配置同步'};
   }
-
-  if (opts.skipUnchanged && normalize(remote || '') === normalize(local)) {
-    logSync({
-      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
-      action: 'sync', status: 'skipped', message: '配置无变化，跳过', changes: diff,
-    });
-    return { ok: true, skipped: true, diff };
-  }
-
   versions.saveVersion(server.id,remote,{source:'before-sync',message:'同步前的远端配置'});
   // 1. 备份
   const backupPath = `${server.config_path}.bak.${Date.now()}`;
@@ -482,6 +503,7 @@ async function syncServer(serverId, opts = {}) {
   if (remote !== null) {
     const b = await ssh.sshExec(server, `cp ${JSON.stringify(server.config_path)} ${JSON.stringify(backupPath)}`);
     backupOk = b.ok;
+    if (!backupOk) throw Error('备份失败，已停止同步');
   }
 
   // 2. 写入
@@ -494,25 +516,34 @@ async function syncServer(serverId, opts = {}) {
     return { ok: false, error: `写入失败: ${w.stderr.trim()}`, diff };
   }
 
+  async function rollback() {
+    const file = JSON.stringify(server.config_path);
+    const restore = backupOk ? `cp ${JSON.stringify(backupPath)} ${file}` : `rm -f ${file}`;
+    try { return (await ssh.sshExec(server,restore)).ok; } catch { return false; }
+  }
   // 3. 语法校验（失败则回滚）
   const check = await ssh.sshCheckConfig(server, server.config_path);
   if (!check.ok) {
-    if (backupOk) {
-      await ssh.sshExec(server, `cp ${JSON.stringify(backupPath)} ${JSON.stringify(server.config_path)}`);
-    }
-    logSync({
-      serverId: server.id, serverName: server.name, groupId: server.group_id, groupName: group?.name,
-      action: 'sync', status: 'error', message: `语法校验失败，已回滚: ${check.output}`, changes: diff,
-    });
-    return { ok: false, error: `语法校验失败，已回滚:\n${check.output}`, diff, rolledBack: true };
+    const rolledBack=await rollback();
+    const error=`语法校验失败，${rolledBack?'已回滚':'回滚失败'}，${check.output}`;
+    logSync({serverId:server.id,serverName:server.name,groupId:server.group_id,groupName:group?.name,
+      action:'sync',status:'error',message:error,changes:diff});
+    return {ok:false,error,diff,rolledBack};
   }
 
   // 4. reload
   let reloadMsg = '无需重载';
   if (opts.reload !== false) {
     const cmd = server.reload_cmd || `systemctl reload ${server.service_name}`;
-    const r = await ssh.sshExec(server, cmd);
-    reloadMsg = r.ok ? `${cmd} 成功` : `${cmd} 失败: ${r.stderr.trim() || r.stdout.trim()}`;
+    const r = await ssh.sshExec(server, cmd).catch(e=>({ok:false,stderr:e.message}));
+    if (!r.ok) {
+      const rolledBack=await rollback();
+      const error=`重载失败，${rolledBack?'配置已回滚':'请检查配置回滚结果'}，${r.stderr || r.stdout || ''}`;
+      logSync({serverId:server.id,serverName:server.name,groupId:server.group_id,groupName:group?.name,
+        action:'sync',status:'error',message:error,changes:diff});
+      return {ok:false,error,diff,rolledBack};
+    }
+    reloadMsg = `${cmd} 成功`;
   }
 
   db.prepare('UPDATE servers SET last_sync_at = ?, last_status = ?, last_config = ?, last_config_at = ?, updated_at = ? WHERE id = ?')
@@ -536,7 +567,7 @@ async function syncServer(serverId, opts = {}) {
 
 /** 批量同步一组内的所有服务器 */
 async function syncGroup(groupId, opts = {}) {
-  const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? AND enabled = 1').all(groupId);
+  const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? AND enabled = 1 AND sync_enabled = 1').all(groupId);
   const results = [];
   for (const s of servers) {
     try {
@@ -557,7 +588,7 @@ async function syncGroup(groupId, opts = {}) {
 
 /** 批量同步所有启用的服务器 */
 async function syncAll(opts = {}) {
-  const servers = db.prepare('SELECT * FROM servers WHERE enabled = 1').all();
+  const servers = db.prepare('SELECT * FROM servers WHERE enabled = 1 AND sync_enabled = 1').all();
   const results = [];
   for (const s of servers) {
     try {
