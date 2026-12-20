@@ -418,6 +418,57 @@ window.setGroupOpen = function (id, open) {
   render();
 };
 
+function networkBytes(n) {
+  if (n==null) return '—';
+  const units=['B','KB','MB','GB','TB','PB'];
+  let i=0;
+  while(n>=1000 && i<units.length-1) { n/=1000; i++; }
+  return Number(n.toFixed(2))+' '+units[i];
+}
+function todayUsage(s) {
+  const u=s.usage, t=u?.today;
+  if (!t) return '<span class="hint">'+(u?.ts?'等待第二次采样':'尚未采集')+'</span>';
+  const percent=t.v4+t.v6 ? Math.round(1000*t.v4/(t.v4+t.v6))/10 : null;
+  const stale=!s.online || Date.now()-Date.parse(u.ts)>600000;
+  return `<div title="${esc(u.devices.join(', '))} · ${esc(fmtTime(u.ts))}"><b>${networkBytes(t.rx+t.tx)}</b>
+    ${stale?'<span class="hint">历史</span>':t.partial?'<span class="hint">部分采样</span>':''}</div>
+    <div class="hint">↓ ${networkBytes(t.rx)}　↑ ${networkBytes(t.tx)}</div>
+    <div class="hint" title="全机 IP 层收发字节占比，包含内网和回环">${percent==null?'协议占比待采集':'IPv4 '+percent+'% · IPv6 '+Number((100-percent).toFixed(1))+'%'}</div>`;
+}
+function monthlyUsage(s) {
+  const u=s.usage;
+  const direction={tx:'出站',rx:'入站',both:'双向'}[u?.direction || 'both'];
+  const remaining=u?.remaining;
+  const calibrated=u?.anchor_day;
+  return `<div><b>${networkBytes(u?.used)}</b> <span class="hint">${direction}${u?.month.partial?' · 部分采样':calibrated?' · 已校准':''}</span></div>
+    ${u?.quota ? `<div class="hint">${remaining==null?'等待采样':remaining<0?'<span class="tag err">超出 '+networkBytes(-remaining)+'</span>':'预计剩余 '+networkBytes(remaining)}</div>
+    ${remaining==null?'':`<progress class="net-meter" value="${Math.min(u.used,u.quota)}" max="${u.quota}"></progress>`}`:''}
+    <button class="net-plan" onclick="editPlan('${s.id}')">${u?.quota?'套餐 '+networkBytes(u.quota):'设置套餐'}</button>`;
+}
+window.editPlan=function(id) {
+  const s=state.servers.find(x=>x.id===id);
+  const u=s.usage;
+  const m=openModal('流量套餐 · '+s.name,`
+    <p class="hint">按香港时间每月 1 日重置。网卡收发量包含转发两端及其他业务，实际扣费以服务商为准。1 GB = 10⁹ 字节。</p>
+    <div class="field"><label>每月额度（GB）</label><input type="number" min="0" id="net-limit" placeholder="留空取消额度" value="${u?.quota?u.quota/1e9:''}"></div>
+    <div class="field"><label>计费方向</label><select id="net-dir"><option value="both">双向</option><option value="tx">仅出站</option><option value="rx">仅入站</option></select></div>
+    <div class="field"><label>校准本月已用量（GB，可选）</label><input type="number" min="0" id="net-used" placeholder="填写服务商当前显示的已用量">
+      <p class="hint">留空保留已有校准。更改计费方向会清除旧校准。${u?.anchor_day?'上次校准于 '+esc(u.anchor_day):''}</p></div>`,
+    '<button class="btn" data-close>取消</button><button class="btn primary" id="net-save">保存</button>');
+  m.querySelector('#net-dir').value=u?.direction||'both';
+  m.querySelector('#net-save').onclick=async()=>{
+    const getGB=key=>{
+      const input=m.querySelector(key);
+      if(input.validity.badInput || input.valueAsNumber<0) throw Error('请填写有效的 GB 数值');
+      return input.value===''?undefined:Math.round(input.valueAsNumber*1e9);
+    };
+    try {
+      await apiPut('/api/servers/'+id+'/network-plan',{quota:getGB('#net-limit')??null,direction:m.querySelector('#net-dir').value,used:getGB('#net-used')});
+      closeModal(); await loadAll(); render(); toast('套餐已保存','ok');
+    } catch(e) { toast(e.message,'err'); }
+  };
+};
+
 /** 单台服务器行 */
 function serverRowHtml(s) {
   const checked = state.selected && state.selected.has(s.id) ? ' checked' : '';
@@ -428,16 +479,8 @@ function serverRowHtml(s) {
       <td>${s.management_mode === 'ssh'
           ? (s.auth_type === 'password' ? '密码' : '<span class="mono">SSH 密钥</span>')
           : agentTag(s)}</td>
-      <td style="white-space:nowrap">
-        <div title="入口入站 ${fmtBytes(s.stats && s.stats.in_bytes)}">↓ ${fmtBytes(s.stats && s.stats.in_bytes)}</div>
-        <div class="hint" title="入口出站 ${fmtBytes(s.stats && s.stats.out_bytes)}">↑ ${fmtBytes(s.stats && s.stats.out_bytes)}</div>
-        <div class="hint" title="当前活跃连接数（frontend scur）">当前连接 ${fmtCount((s.stats && s.stats.current_sessions) || 0)}</div>
-      </td>
-      <td style="white-space:nowrap">
-        <div title="转发到后端入站 ${fmtBytes(s.stats && s.stats.backend_in_bytes)}">↓ ${fmtBytes(s.stats && s.stats.backend_in_bytes)}</div>
-        <div class="hint" title="转发到后端出站 ${fmtBytes(s.stats && s.stats.backend_out_bytes)}">↑ ${fmtBytes(s.stats && s.stats.backend_out_bytes)}</div>
-        <div class="hint" title="自 haproxy 上次重启以来的累计连接总数（frontend stot）">累计会话 ${fmtCount((s.stats && s.stats.sessions) || 0)}</div>
-      </td>
+      <td class="net-cell">${todayUsage(s)}</td>
+      <td class="net-cell">${monthlyUsage(s)}</td>
       <td>${(window.healthTagDebounced ? healthTagDebounced(s) : healthTag(s.stats))}<div><button class="btn sm" onclick="showTraffic('${s.id}')">详情</button></div></td>
       <td class="mono" style="color:var(--fg2)">${esc(s.config_path)}</td>
       <td>${s.last_status ? statusTag(s.last_status) : '<span class="tag">未同步</span>'}</td>
@@ -491,11 +534,12 @@ function viewServers() {
   if (orphan.length) groups.push({ g: { id: '__orphan__', name: '未分组' }, ss: orphan });
 
   const head = `<table>
-    <thead><tr><th style="width:34px"><input type="checkbox" aria-label="全选当前可见服务器" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="haproxy 443 frontend 的累计流量（bin/bout）">443 总流量</th><th title="转发到后端 server 的累计流量（bin/bout）">转发后端流量</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
+    <thead><tr><th style="width:34px"><input type="checkbox" aria-label="全选当前可见服务器" onchange="toggleSelAll()"></th><th>名称</th><th>地址</th><th>认证</th><th title="默认路由网卡，香港时间，↓ 入站、↑ 出站">今日双向 · 网卡</th><th title="按每台机器的计费方向估算">本月已用 · 套餐</th><th>后端健康</th><th>配置路径</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>`;
 
   const bodies = groups.map(({ g, ss }) => {
     const open = isGroupOpen(g.id);
     const sum = groupSummary(ss);
+    const measured = ss.map(s=>s.usage?.today).filter(Boolean);
     const health = sum.total
       ? (sum.down > 0
           ? `<span class="tag err">异常 ${sum.up}/${sum.total}</span>`
@@ -510,8 +554,7 @@ function viewServers() {
             <b>${esc(g.name)}</b>
             <span class="tag">${sum.count} 台</span>
             <span class="tag ${sum.online === sum.count ? 'ok' : (sum.online ? 'warn' : 'err')}">在线 ${sum.online}/${sum.count}</span>
-            <span class="hint" title="该组 443 端口总流量">↓ ${fmtBytes(sum.inB)} ↑ ${fmtBytes(sum.outB)}</span>
-            <span class="hint" title="该组转发到后端的流量">后端 ↓ ${fmtBytes(sum.bIn)} ↑ ${fmtBytes(sum.bOut)}</span>
+            <span class="hint">今日网卡双向 ${networkBytes(measured.length?measured.reduce((a,t)=>a+t.rx+t.tx,0):null)} · 已采集 ${measured.length}/${ss.length}</span>
             ${health}
             <span class="grp-ops" onclick="event.stopPropagation()">
               ${g.id === '__orphan__' ? '' : `<button class="btn sm" onclick="openGroup('${esc(g.id)}')">管理</button>
@@ -1677,12 +1720,18 @@ window.showTraffic = async function (id) {
   const totalBe = (d.daily || []).reduce((a, x) => a + Number(x.be_out_bytes || 0), 0);
 
   openModal('流量统计 · ' + (d.server_name || ''), `
+    <div class="cards"><div class="card"><div class="lbl">今日网卡双向</div>${todayUsage(s)}</div>
+    <div class="card"><div class="lbl">本月已用</div>${monthlyUsage(s)}</div></div>
+    <p class="hint">默认路由网卡 ${esc(s.usage?.devices.join(', ')||'待上报')} · 香港时间 · IPv4 / IPv6 占比按全机 IP 层字节计算，包含内网和回环。</p>
+    <h3>HAProxy 运行计数</h3>
+    <p class="hint">重载或重启可能归零。前后端记录同一次转发的两侧。当前连接是采样时仍在使用的连接，累计会话按建立次数计算。${cur?.entrance_status==='mixed'?'入口同时监听其他端口，包含其流量。':cur?.entrance_status==='unknown'?'未识别 443 监听。':''}</p>
     <div class="cards" style="margin-bottom:12px">
-      <div class="card"><div class="lbl">443 入站(累计)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.in_bytes)}</div></div>
-      <div class="card"><div class="lbl">443 出站(累计)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.out_bytes)}</div></div>
+      <div class="card"><div class="lbl">入口入站（累计）</div><div class="num" style="font-size:17px">${!cur||cur.entrance_status==='unknown'?'—':fmtBytes(cur.in_bytes)}</div></div>
+      <div class="card"><div class="lbl">入口出站（累计）</div><div class="num" style="font-size:17px">${!cur||cur.entrance_status==='unknown'?'—':fmtBytes(cur.out_bytes)}</div></div>
       <div class="card"><div class="lbl">转发后端(入)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_in_bytes)}</div></div>
       <div class="card"><div class="lbl">转发后端(出)</div><div class="num" style="font-size:17px">${fmtBytes(cur && cur.backend_out_bytes)}</div></div>
-      <div class="card"><div class="lbl">当前连接</div><div class="num" style="font-size:17px">${Number((cur && cur.current_sessions) || 0)}</div></div>
+      <div class="card"><div class="lbl">当前连接</div><div class="num" style="font-size:17px">${!cur||cur.entrance_status==='unknown'||!s.online?'—':fmtCount(cur.current_sessions)}</div></div>
+      <div class="card"><div class="lbl">累计会话</div><div class="num" style="font-size:17px">${!cur||cur.entrance_status==='unknown'?'—':fmtCount(cur.sessions)}</div></div>
       <div class="card"><div class="lbl">后端健康</div><div class="num" style="font-size:17px">${liveHealth(state.servers.find(s=>s.id===id)) ? healthTag(cur) : '离线 · 历史数据'}</div></div>
       <div class="card"><div class="lbl">统计天数</div><div class="num" style="font-size:17px">${(d.daily || []).length}</div></div>
       <div class="card"><div class="lbl">累计日入站</div><div class="num" style="font-size:17px">${fmtBytes(totalIn)}</div></div>

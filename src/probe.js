@@ -435,7 +435,10 @@ function saveStats(serverId, stats) {
     // 后端健康去抖：连续 N 个周期异常才判定异常，避免瞬时抖动误报
     try { scheduler.updateHealth(serverId, up, down, total); } catch (e) { /* 忽略 */ }
     const row=db.prepare('SELECT * FROM server_stats WHERE id=?').get(inserted.lastInsertRowid);
-    daily.record(db,row,prev);
+    const previous = parseJson(srv.stats_json,null);
+    const changed = previous && stats.entrance_status &&
+      (stats.frontend_name!==previous.frontend_name || stats.entrance_status==='unknown');
+    daily.record(db,row,changed ? null : prev);
     require('./ip-traffic').record(db,srv,stats.destinations,ts);
     db.prepare('DELETE FROM server_stats WHERE server_id = ? AND id NOT IN (SELECT id FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000)').run(serverId, serverId);
     db.exec('COMMIT');

@@ -113,6 +113,13 @@ function viewTraffic() {
   }, { in: 0, out: 0, beIn: 0, beOut: 0, sessions: 0 });
   const max = rows.reduce((m, r) => Math.max(m, Number(r.in_bytes || 0) + Number(r.out_bytes || 0)), 0);
   return `
+  <div class="panel"><h3>VPS 网卡流量与套餐</h3>
+    <p class="hint">香港时间 · ↓ 入站 / ↑ 出站 · 全机 IPv4 / IPv6 收发占比 · 部分采样时可在套餐中校准本月已用量。</p>
+    <div class="tbl-wrap"><table><thead><tr><th>服务器</th><th>今日双向</th><th>本月已用与剩余</th><th>最后采样</th></tr></thead><tbody>
+    ${state.servers.map(s=>`<tr><td>${esc(s.name)}</td><td class="net-cell">${todayUsage(s)}</td><td class="net-cell">${monthlyUsage(s)}</td><td>${s.usage?.ts?fmtTime(s.usage.ts):'—'}</td></tr>`).join('')}
+    </tbody></table></div>
+  </div>
+  <h3>HAProxy 转发流量</h3>
   <div class="row" style="margin-bottom:14px">
     <select id="t-days" onchange="loadDailyStats(this.value)">
       <option value="7" ${state.trafficDays===7?'selected':''}>最近 7 天</option>
@@ -120,11 +127,11 @@ function viewTraffic() {
       <option value="90" ${state.trafficDays===90?'selected':''}>最近 90 天</option>
       <option value="365" ${state.trafficDays===365?'selected':''}>最近 1 年</option>
     </select>
-    <span class="hint">香港时间 · 仅合计可核算流量。部分采样表示基准或时段有缺失。</span>
+    <span class="hint">HAProxy · 香港时间 · 仅合计可核算流量。部分采样表示基准或时段有缺失。</span>
   </div>
   <div class="cards">
-    <div class="card"><div class="lbl">443 总入站</div><div class="num">${fmtBytes(sum.in)}</div></div>
-    <div class="card"><div class="lbl">443 总出站</div><div class="num">${fmtBytes(sum.out)}</div></div>
+    <div class="card"><div class="lbl">入口总入站</div><div class="num">${fmtBytes(sum.in)}</div></div>
+    <div class="card"><div class="lbl">入口总出站</div><div class="num">${fmtBytes(sum.out)}</div></div>
     <div class="card"><div class="lbl">转发后端入站</div><div class="num">${fmtBytes(sum.beIn)}</div></div>
     <div class="card"><div class="lbl">转发后端出站</div><div class="num">${fmtBytes(sum.beOut)}</div></div>
     <div class="card"><div class="lbl">累计会话</div><div class="num">${fmtCount(sum.sessions)}</div></div>

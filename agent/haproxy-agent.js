@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.13.1';
+const AGENT_VERSION = '1.14.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -112,8 +112,70 @@ function detectHostIPv6() {
   return [...addresses].sort();
 }
 
+// The default-route devices include both legs of forwarding and other VPS traffic.
+function networkSample(read = file => fs.readFileSync(file, 'utf8')) {
+  const devices = new Set();
+  const optional = file => { try { return read(file); } catch { return ''; } };
+  for (const line of optional('/proc/net/route').trim().split('\n')) {
+    const f = line.trim().split(/\s+/);
+    if (f[1] === '00000000' && f[7] === '00000000' && (parseInt(f[3],16)&1)) devices.add(f[0]);
+  }
+  for (const line of optional('/proc/net/ipv6_route').trim().split('\n')) {
+    const f = line.trim().split(/\s+/);
+    if (/^0{32}$/.test(f[0]) && f[1] === '00' && (parseInt(f[8],16)&1)) devices.add(f[9]);
+  }
+  devices.delete('lo');
+  const links = [];
+  for (const line of optional('/proc/net/dev').split('\n')) {
+    const [name, values] = line.trim().split(':');
+    if (!devices.has(name) || !values) continue;
+    const f = values.trim().split(/\s+/);
+    links.push({name, rx:Number(f[0]), tx:Number(f[8])});
+  }
+  if (!links.length) return;
+  const sample = {links, boot: optional('/proc/sys/kernel/random/boot_id').trim()};
+  // IP layer totals cover all interfaces. They are used only for the protocol split.
+  const [keys, vals] = optional('/proc/net/netstat').split('\n').filter(l=>l.startsWith('IpExt:')).map(l=>l.trim().split(/\s+/));
+  const v6 = optional('/proc/net/snmp6');
+  const get6 = key => Number(v6.match(new RegExp('^Ip6'+key+'\\s+(\\d+)', 'm'))?.[1]);
+  if (keys && vals && v6) {
+    const v4 = Number(vals[keys.indexOf('InOctets')])+Number(vals[keys.indexOf('OutOctets')]);
+    const v6total = get6('InOctets')+get6('OutOctets');
+    if (Number.isSafeInteger(v4) && Number.isSafeInteger(v6total)) Object.assign(sample,{v4,v6:v6total});
+  }
+  return sample;
+}
+
+// Sum each dedicated 443 frontend once, even with multiple binds on one frontend.
+function entranceStats(frontends, config) {
+  const ports = new Map();
+  let name;
+  for (const raw of String(config || '').split('\n')) {
+    const line = raw.split('#')[0].trim();
+    const section = line.match(/^(frontend|listen|global|defaults|backend|peers|resolvers|userlist|program|cache|ring|mailers|log-forward)(?:\s+(\S+))?(?:\s|$)/i);
+    if (section) {
+      name = /^(frontend|listen)$/i.test(section[1]) ? section[2] : null;
+      if (name) ports.set(name, new Set());
+    }
+    const bind = line.match(/^bind\s+(\S+)/i);
+    if (!name || !bind) continue;
+    const set = ports.get(name);
+    for (const addr of bind[1].split(',')) {
+      const m = addr.match(/:(\d+)(?:-(\d+))?$/);
+      if (m && +m[1]<=443 && +(m[2]||m[1])>=443) set.add(443);
+      if (!m || +m[1]!==443 || +(m[2]||m[1])!==443) set.add('other');
+    }
+  }
+  const matches = frontends.filter(f=>ports.get(f.name)?.has(443));
+  const mixed = matches.some(f=>ports.get(f.name).has('other'));
+  const names = matches.map(f=>f.name).sort();
+  const sum = k => matches.reduce((a,f)=>a+f[k],0);
+  return {frontend_name:names.join(', '), entrance_status:!names.length?'unknown':mixed?'mixed':'exact',
+    in_bytes:sum('bin'),out_bytes:sum('bout'),sessions:sum('stot'),current_sessions:sum('scur')};
+}
+
 if (require.main !== module) {
-  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6 };
+  module.exports = { parseDestinationStats, readDestinationStats, detectHostIPv6, networkSample, entranceStats };
   return;
 }
 
@@ -752,7 +814,7 @@ function serverErrorCounts(r) {
  * （backend 名与 server 名排序不一致时很常见），因此这里采用两遍解析：
  *   第一遍建立 BACKEND 索引，第二遍再把 server 行回填进对应的 backend。
  */
-function collectStats(source = {}) {
+function collectStats(source = {}, config) {
   let text = '';
   for (const sock of STAT_SOCKETS) {
     if (!fs.existsSync(sock)) continue;
@@ -872,15 +934,7 @@ function collectStats(source = {}) {
     else if (item.warning) (be.warning = be.warning || []).push({ name: sv, status: status, reasons: reasons, errors: item.errors });
   }
 
-  // ---- 443 入口：优先名字里含 443 的 frontend，否则取流量最大的 frontend ----
-  let fe = frontends.find(f => /443/.test(f.name)) || null;
-  if (!fe) {
-    fe = frontends.slice().sort((a, b) => (b.bin + b.bout) - (a.bin + a.bout))[0] || null;
-  }
-  const inBytes = fe ? fe.bin : 0;
-  const outBytes = fe ? fe.bout : 0;
-  const sessions = fe ? fe.stot : 0;
-  const currentSessions = fe ? fe.scur : 0;
+  const entrance = entranceStats(frontends, config ?? readConfig(detectConfigPath()).content);
 
   // 后端总流量：优先用 BACKEND 汇总行（避免与 server 行重复计数），
   // 若无 BACKEND 行（如只有 server 行）则退化为 server 行累加
@@ -899,11 +953,7 @@ function collectStats(source = {}) {
   return {
     ok: true,
     ts: new Date().toISOString(),
-    frontend_name: fe ? fe.name : '',
-    in_bytes: inBytes,
-    out_bytes: outBytes,
-    sessions: sessions,
-    current_sessions: currentSessions,
+    ...entrance,
     backend_in_bytes: beIn,
     backend_out_bytes: beOut,
     srv_up: srvUp, srv_down: srvDown, srv_total: srvTotal,
@@ -1366,7 +1416,7 @@ async function main() {
         const hash = r.ok ? crypto.createHash('sha256').update(r.content).digest('hex').slice(0, 16) : '';
         let stats = null;
         const source = {};
-        try { stats = collectStats(source); } catch (e) { stats = { ok: false, error: String(e && e.message || e) }; }
+        try { stats = collectStats(source, r.content); } catch (e) { stats = { ok: false, error: String(e && e.message || e) }; }
         if (stats.ok && r.ok && /\btable hp_panel_dst443\b/.test(r.content)) {
           try { stats.destinations = await readDestinationStats(source); }
           catch { stats.destinations = { status:'error' }; }
@@ -1380,6 +1430,7 @@ async function main() {
         await request('POST', '/api/probe/poll', {
           probe_key: probeKey, heartbeat: true, config_hash: hash, stats, host_ip: hostIpNow,
           host_ipv6: detectHostIPv6(),
+          network: networkSample(),
           haproxy_installed: hpInstalled, haproxy_version: hpVersion,
         }).catch(() => {});
       }
