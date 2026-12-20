@@ -211,7 +211,7 @@ route('POST', '/api/probe/poll', async (req, res) => {
   const server = probe.findByProbeKey(key);
   if (!server) return json(res, 401, { error: '探针凭据无效' });
   // 心跳携带的 host_ip 用于 IP 自动纠正（换 IP / 云厂商漂移）
-  const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version, clientIp(req));
+  const tasks = probe.poll(server.id, b.host_ip, b.haproxy_installed, b.haproxy_version, clientIp(req), b.heartbeat === true);
   // 探针顺带上报流量统计（60 秒心跳一次）
   if (b.stats && typeof b.stats === 'object') {
     try { probe.saveStats(server.id, b.stats); } catch (e) { console.error('[stats]',e.message); }
@@ -376,9 +376,9 @@ route('POST', '/api/groups', async (req, res) => {
   const b = await readBody(req);
   if (!b.name) return json(res, 400, { error: 'name required' });
   const id = uid();
-  db.prepare(`INSERT INTO groups (id,name,description,template,template_id,vars,sync_interval,auto_sync,created_at,updated_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, b.name, b.description || '', b.template || '', b.template_id || null, JSON.stringify(b.vars || {}), b.sync_interval | 0, b.auto_sync ? 1 : 0, now(), now());
+  db.prepare(`INSERT INTO groups (id,name,description,template,template_id,vars,sync_interval,auto_sync,ip_traffic,created_at,updated_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(id, b.name, b.description || '', b.template || '', b.template_id || null, JSON.stringify(b.vars || {}), b.sync_interval | 0, b.auto_sync ? 1 : 0, b.ip_traffic ? 1 : 0, now(), now());
   audit(req, 'group_create', { targetType: 'group', targetId: id, targetName: b.name, detail: '新建分组' });
   json(res, 201, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(id)));
 });
@@ -394,11 +394,11 @@ route('PUT', '/api/groups/:id', async (req, res, p) => {
   const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id);
   if (!g) return json(res, 404, { error: 'not found' });
   const b = await readBody(req);
-  db.prepare(`UPDATE groups SET name=?,description=?,template=?,template_id=?,vars=?,sync_interval=?,auto_sync=?,updated_at=? WHERE id=?`)
+  db.prepare(`UPDATE groups SET name=?,description=?,template=?,template_id=?,vars=?,sync_interval=?,auto_sync=?,ip_traffic=?,updated_at=? WHERE id=?`)
     .run(b.name ?? g.name, b.description ?? g.description, b.template ?? g.template,
       (b.template_id !== undefined ? (b.template_id || null) : g.template_id),
       b.vars !== undefined ? JSON.stringify(b.vars) : g.vars,
-      b.sync_interval ?? g.sync_interval, (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : g.auto_sync), now(), p.id);
+      b.sync_interval ?? g.sync_interval, (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : g.auto_sync), b.ip_traffic === undefined ? g.ip_traffic : Number(!!b.ip_traffic), now(), p.id);
   audit(req, 'group_update', { targetType: 'group', targetId: p.id, targetName: b.name ?? g.name, detail: '修改分组/模板/自动同步设置' });
   json(res, 200, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id)));
 });
@@ -1323,6 +1323,11 @@ route('GET', '/api/servers/:id/health', (req, res, p) => {
 // ============================================================
 // 每日流量（按天汇总，长期保留）
 // ============================================================
+route('GET', '/api/ip-traffic', (req, res, p, url) => {
+  const days = Math.min(365,Math.max(1,Math.floor(Number(url.searchParams.get('days')) || 30)));
+  json(res,200,require('./ip-traffic').summary(db,days));
+});
+
 route('GET', '/api/daily-stats', (req, res, p, url) => {
   const gid = String(url.searchParams.get('group_id') || '');
   const days = Math.min(365,Math.max(1,Math.floor(Number(url.searchParams.get('days')) || 30)));

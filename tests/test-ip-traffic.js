@@ -1,0 +1,50 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ip = require('../src/ip-traffic');
+const {parseDestinationStats} = require('../agent/haproxy-agent');
+process.env.DATA_DIR = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'hap-ip-'));
+const {db,now} = require('../src/db');
+const sync = require('../src/sync');
+const probe = require('../src/probe');
+try {
+  const config = 'frontend v4\n bind *:443\nfrontend v6\n bind [::]:443 v6only\nfrontend other\n bind :80\n';
+  const server = {id:'s',name:'dual',host:'local',vars:'{}'};
+  assert.equal(sync.renderConfig({template:config},server).content,config);
+  const rendered = sync.renderConfig({template:config,ip_traffic:1},server).content;
+  assert.equal(rendered.match(/track-sc2/g).length,2);
+  assert.equal(rendered.match(/stick-table type/g).length,1);
+  assert.throws(()=>ip.instrument('frontend test\n bind :80\n'),/443/);
+  assert.throws(()=>ip.instrument(rendered),/重复/);
+  assert.match(ip.instrument(config+' tcp-request connection track-sc2 src\n'),/track-sc1 dst/);
+  db.prepare("INSERT INTO groups(id,name,created_at,updated_at) VALUES('g','g',?,?)").run(now(),now());
+  db.prepare("INSERT INTO servers(id,name,group_id,host,username,created_at,updated_at) VALUES('s','dual','g','local','',?,?)").run(now(),now());
+  const header='Pid: 111\n# table: hp_panel_dst443, type: ipv6, size:4096, used:';
+  const sample = parseDestinationStats(header+'2\n0x123: key=::ffff:192.0.2.3 use=1 bytes_in_cnt=100 bytes_out_cnt=200\n0x234: key=2001:db8::1 use=0 bytes_in_cnt=200 bytes_out_cnt=300\n');
+  assert.equal(sample.status,'ok');
+  assert.equal(sample.rows[0].ip,'192.0.2.3');
+  assert.equal(sample.rows[1].family,6);
+  assert.equal(parseDestinationStats(header+'1\n').status,'incomplete');
+  function save(destinations){probe.saveStats('s',{srv_total:1,in_bytes:1000,out_bytes:1000,destinations});}
+  save(sample);
+  assert(ip.summary(db,1).every(r=>r.in_bytes===0));
+  sample.rows[0].in_bytes+=37;
+  sample.rows[1].out_bytes+=90;
+  save(sample); save(sample);
+  const today = probe.getStats('s',10).ip_today;
+  assert.deepEqual(today.map(x=>[x.family,x.in_bytes,x.out_bytes]),[[6,0,90],[4,37,0]]);
+  save({pid:'222',status:'ok',rows:[{ip:'192.0.2.3',in_bytes:44,out_bytes:2}]});
+  assert.equal(ip.summary(db,1).find(r=>r.family===4).in_bytes,81);
+  const old = {id:'s',stats_json:JSON.stringify({destinations:{pid:'333',status:'ok',rows:[]}})};
+  ip.record(db,old,{pid:'333',status:'ok',rows:[{ip:'::1',in_bytes:5,out_bytes:6}]},'2020-01-01T16:00:00Z');
+  assert.equal(db.prepare("select day from ip_traffic_daily where ip='::1'").get().day,'2020-01-02');
+  assert.equal(ip.summary(db,365).length,2);
+  probe.createTask('s','read_config',{});
+  assert.equal(probe.poll('s',null,null,null,null,true).length,0);
+  assert.equal(probe.poll('s').length,1);
+  console.log('PASS IP accounting, resets, day boundary, heartbeat');
+} finally {
+  db.close();
+  fs.rmSync(process.env.DATA_DIR,{recursive:true,force:true});
+}

@@ -304,7 +304,7 @@ function cleanupStaleTasks() {
  * 机器换 IP（云厂商漂移 / 重装 / 换机）后，面板必须能自动纠正 host，
  * 否则面板永远显示旧 IP，SSH 模式也会连不上。
  */
-function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remoteIpRaw) {
+function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remoteIpRaw, heartbeatOnly=false) {
   // 超时清理（全局，不限于当前服务器）。
   // pending 与 running 都要处理：running 是 agent 已领取但执行中，若 agent 中途掉线，
   // 任务会永远卡在 running，导致面板侧 waitTask 一直等到超时。
@@ -312,7 +312,7 @@ function poll(serverId, hostIpRaw, haproxyInstalledRaw, haproxyVersionRaw, remot
   // 会堆积大量僵尸 pending/running 任务，这里改成全局清理。
   cleanupStaleTasks();
 
-  const tasks = db.prepare("SELECT * FROM probe_tasks WHERE server_id = ? AND status = 'pending' ORDER BY created_at LIMIT 5")
+  const tasks = heartbeatOnly ? [] : db.prepare("SELECT * FROM probe_tasks WHERE server_id = ? AND status = 'pending' ORDER BY created_at LIMIT 5")
     .all(serverId);
 
   // 标记为已领取
@@ -388,9 +388,9 @@ function saveStats(serverId, stats) {
   if (!stats || typeof stats !== 'object' || stats.ok===false) return null;
   stats = normalizeStats(stats);
   const daily = require('./daily');
-  if (daily.missing({srv_total:num(stats.srv_total),in_bytes:num(stats.in_bytes),out_bytes:num(stats.out_bytes),
+  if (!stats.destinations && daily.missing({srv_total:num(stats.srv_total),in_bytes:num(stats.in_bytes),out_bytes:num(stats.out_bytes),
     be_in_bytes:num(stats.backend_in_bytes),be_out_bytes:num(stats.backend_out_bytes),sessions:num(stats.sessions)})) return null;
-  const srv = db.prepare('SELECT id, group_id FROM servers WHERE id = ?').get(serverId);
+  const srv = db.prepare('SELECT id, group_id, stats_json FROM servers WHERE id = ?').get(serverId);
   if (!srv) return null;
   const ts = now();
   db.exec('BEGIN IMMEDIATE');
@@ -414,6 +414,7 @@ function saveStats(serverId, stats) {
     try { scheduler.updateHealth(serverId, up, down, total); } catch (e) { /* 忽略 */ }
     const row=db.prepare('SELECT * FROM server_stats WHERE id=?').get(inserted.lastInsertRowid);
     daily.record(db,row,prev);
+    require('./ip-traffic').record(db,srv,stats.destinations,ts);
     db.prepare('DELETE FROM server_stats WHERE server_id = ? AND id NOT IN (SELECT id FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000)').run(serverId, serverId);
     db.exec('COMMIT');
   } catch(e) { db.exec('ROLLBACK'); throw e; }
@@ -437,6 +438,7 @@ function getStats(serverId, limit) {
   return {
     current: parseJson(s && s.stats_json, null),
     current_at: (s && s.stats_at) || null,
+    ip_today: require('./ip-traffic').summary(db,1,serverId),
     history: history,
     daily: daily,
   };

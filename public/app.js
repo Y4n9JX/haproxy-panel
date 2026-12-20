@@ -83,7 +83,7 @@ window.__hapParameterize = function (content, selected) {
 
 /* ============ state ============ */
 const state = { groups: [], servers: [], logs: [], stats: {}, view: (localStorage.getItem('hp.view') || 'overview'), user: null,
-  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], trafficDays: [7,30,90,365].includes(Number(localStorage.getItem('hp.days'))) ? Number(localStorage.getItem('hp.days')) : 30, selected: new Set() };
+  templates: [], audit: [], alerts: [], alertSettings: null, dailyStats: [], ipTraffic: [], trafficDays: [7,30,90,365].includes(Number(localStorage.getItem('hp.days'))) ? Number(localStorage.getItem('hp.days')) : 30, selected: new Set() };
 
 /* ============ 数据变更推送（SSE 优先，轮询兜底） ============ */
 
@@ -856,7 +856,12 @@ window.editGroup = function (id) {
         <input id="g-sync-interval" type="number" min="1" value="${g?.sync_interval || 15}" ${g?.auto_sync ? '' : 'disabled'}>
         <div class="hint">开启后由面板调度器按间隔自动同步本组（各组错峰执行）。</div>
       </div>
-    </div>    <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
+    </div>
+    <div class="field">
+      <label><input type="checkbox" style="width:auto" id="g-ip-traffic" ${g?.ip_traffic ? 'checked' : ''}> 按入口 IP 统计 443 流量</label>
+      <div class="hint">需要 Agent 1.13.0 及以上。配置同步后生效，使用一个空闲连接跟踪槽位。建议先预览差异。</div>
+    </div>
+    <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
     <div class="field">
       <label>HAProxy 配置模板</label>
       <div class="viz-tabs">
@@ -1041,6 +1046,7 @@ window.editGroup = function (id) {
       vars,
       template: m.querySelector('#g-template').value,
       template_id: m.querySelector('#g-template-id') ? (m.querySelector('#g-template-id').value || null) : null,
+      ip_traffic: m.querySelector('#g-ip-traffic').checked,
       auto_sync: m.querySelector('#g-auto-sync') ? m.querySelector('#g-auto-sync').value === '1' : false,
       sync_interval: m.querySelector('#g-sync-interval') ? Number(m.querySelector('#g-sync-interval').value || 15) : 15,
     };
@@ -1675,6 +1681,7 @@ window.showTraffic = async function (id) {
       <div class="card"><div class="lbl">累计日转发后端</div><div class="num" style="font-size:17px">${fmtBytes(totalBe)}</div></div>
     </div>
     <div class="hint" style="margin-bottom:8px">数据时间：${esc(fmtTime(d.current_at))} · 入口：${esc((cur && cur.frontend_name) || '-')}</div>
+    ${ipBreakdown(d.ip_today || [], '今日入口 IP 流量', s, cur?.destinations)}
     <div class="panel"><h3>后端服务器明细</h3>
       <table><thead><tr><th>后端服务器</th><th>转发到</th><th>状态</th><th>检查</th><th>上次检查</th><th>入站</th><th>出站</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
       <tbody>${beRows || '<tr><td colspan="9" class="hint">暂无数据</td></tr>'}</tbody></table>

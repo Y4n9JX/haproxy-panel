@@ -25,7 +25,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.12.0';
+const AGENT_VERSION = '1.13.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -54,6 +54,50 @@ function parseArgs(argv) {
     else if (a === '--help' || a === '-h') out.help = true;
   }
   return out;
+}
+
+// Local destination counters, shared by IPv4, IPv6 and dual-stack binds.
+function parseDestinationStats(text) {
+  const header = text.match(/^# table: hp_panel_dst443, type: ipv6, size:(\d+), used:(\d+)/m);
+  if (!header) return { status: 'disabled' };
+  const rows = [];
+  for (const line of text.split('\n')) {
+    const match = line.match(/\bkey=(\S+).*?\bbytes_in_cnt=(\d+).*?\bbytes_out_cnt=(\d+)/);
+    if (!match) continue;
+    const ip = match[1].replace(/^::ffff:(?=\d+\.)/i,'');
+    const family = require('node:net').isIP(ip);
+    if (!family) continue;
+    rows.push({ ip, family, in_bytes: Number(match[2]), out_bytes: Number(match[3]) });
+  }
+  if (rows.length !== Number(header[2])) return { status:'incomplete' };
+  const pid = text.match(/^Pid:\s*(\d+)/m);
+  return { status: rows.length >= Number(header[1]) ? 'full' : 'ok', pid: pid?.[1] || '', rows };
+}
+
+function readDestinationStats(endpoint) {
+  return new Promise(resolve => {
+    const socket = require('node:net').createConnection(endpoint);
+    let text = '';
+    const timer = setTimeout(() => finish({ status:'error' }), 2500);
+    function finish(value) {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(value);
+    }
+    socket.setEncoding('utf8');
+    socket.on('connect', () => socket.write('show info;show table hp_panel_dst443\n'));
+    socket.on('data', chunk => {
+      text += chunk;
+      if (text.length > 2 * 1024 * 1024) finish({ status:'incomplete' });
+    });
+    socket.on('end', () => finish(parseDestinationStats(text)));
+    socket.on('error', () => finish({ status:'error' }));
+  });
+}
+
+if (require.main !== module) {
+  module.exports = { parseDestinationStats, readDestinationStats };
+  return;
 }
 
 const args = parseArgs(process.argv);
@@ -690,15 +734,19 @@ function serverErrorCounts(r) {
  * （backend 名与 server 名排序不一致时很常见），因此这里采用两遍解析：
  *   第一遍建立 BACKEND 索引，第二遍再把 server 行回填进对应的 backend。
  */
-function collectStats() {
+function collectStats(source = {}) {
   let text = '';
   for (const sock of STAT_SOCKETS) {
     if (!fs.existsSync(sock)) continue;
+    source.path = sock;
     text = readStatUnix(sock);
     if (text) break;
   }
   if (!text) {
     for (const addr of STAT_TCP) {
+      delete source.path;
+      source.host = addr.split(':')[0];
+      source.port = Number(addr.split(':')[1]);
       text = readStatTcp(addr);
       if (text) break;
     }
@@ -729,6 +777,7 @@ function collectStats() {
   // ---- 第一遍：frontend / backend 行 ----
   for (const r of rows) {
     const px = r.pxname || '';
+    if (px === 'hp_panel_dst443') continue;
     const sv = r.svname || '';
     const bin = numOf(r.bin), bout = numOf(r.bout);
     const stot = numOf(r.stot), scur = numOf(r.scur);
@@ -1297,7 +1346,12 @@ async function main() {
         const r = readConfig(cfgPath);
         const hash = r.ok ? crypto.createHash('sha256').update(r.content).digest('hex').slice(0, 16) : '';
         let stats = null;
-        try { stats = collectStats(); } catch (e) { stats = { ok: false, error: String(e && e.message || e) }; }
+        const source = {};
+        try { stats = collectStats(source); } catch (e) { stats = { ok: false, error: String(e && e.message || e) }; }
+        if (stats.ok && r.ok && /\btable hp_panel_dst443\b/.test(r.content)) {
+          try { stats.destinations = await readDestinationStats(source); }
+          catch { stats.destinations = { status:'error' }; }
+        }
         // 心跳带上本机 IP：IP 变化（换 IP / 重装 / 云厂商漂移）时面板能自动纠正
         let hostIpNow = '';
         try { hostIpNow = detectHostIp(); } catch { /* ignore */ }

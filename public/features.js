@@ -74,6 +74,35 @@ async function refreshTemplates() {
 function coverageTag(r) {
   return r.coverage===0 ? ' <span class="tag">缺少采样</span>' : r.coverage===1 ? ' <span class="tag warn">部分采样</span>' : '';
 }
+function ipBreakdown(rows, title, server, sample) {
+  const total = rows.reduce((a,r)=>a+r.in_bytes+r.out_bytes,0);
+  const pct = n => total ? (100*n/total).toFixed(1)+'%' : '—';
+  const status = sample?.status;
+  let notice = '在分组编辑中开启「按入口 IP 统计 443 流量」，再同步配置。';
+  if (server && state.groups.find(g=>g.id===server.group_id)?.ip_traffic) {
+    notice = '等待采集。请确认已同步配置，并使用 Agent 1.13.0 或更高版本。';
+    if (status==='ok') notice = rows.length ? '首次采样作为基准，此后按增量统计。' : '采集已开启，尚未观察到连接。';
+    if (status==='full') notice = '地址表已满，可能遗漏部分 IP。';
+    if (status==='error' || status==='incomplete') notice = '最近一次读取未完成，仅展示已采集数据。';
+    if (!liveHealth(server)) notice = '服务器离线，仅展示已采集数据。';
+  } else if (!server && rows.length) notice = '仅统计已采集的入口地址。占比按入站与出站之和计算。';
+  const summary = [4,6].map(f=>{
+    const bytes=rows.filter(r=>r.family===f).reduce((a,r)=>a+r.in_bytes+r.out_bytes,0);
+    return `<span class="tag">IPv${f}　${fmtBytes(bytes)} · ${pct(bytes)}</span>`;
+  }).join(' ');
+  return `<div class="panel"><h3>${esc(title)}</h3>
+    <p class="hint">${esc(notice)} NAT 环境显示 HAProxy 实际看到的目标地址。</p>
+    ${rows.length ? `<div class="row" style="margin-bottom:10px">${summary}</div>
+      <div class="tbl-wrap"><table>
+      <thead><tr>${server?'':'<th>服务器</th>'}<th>入口 IP</th><th>协议</th><th>入站</th><th>出站</th><th>合计</th><th>占比</th><th>最后采样</th></tr></thead>
+      <tbody>${rows.map(r=>`<tr>${server?'':'<td>'+esc(r.server_name)+'</td>'}
+        <td class="mono">${esc(r.ip)}</td><td>IPv${Number(r.family)}</td>
+        <td>${fmtBytes(r.in_bytes)}</td><td>${fmtBytes(r.out_bytes)}</td>
+        <td><b>${fmtBytes(r.in_bytes+r.out_bytes)}</b></td><td>${pct(r.in_bytes+r.out_bytes)}</td>
+        <td>${fmtTime(r.updated_at)}</td></tr>`).join('')}</tbody>
+      </table></div>` : ''}</div>`;
+}
+
 function viewTraffic() {
   const rows = state.dailyStats || [];
   const sum = rows.reduce((a, r) => {
@@ -101,6 +130,7 @@ function viewTraffic() {
     <div class="card"><div class="lbl">累计会话</div><div class="num">${fmtCount(sum.sessions)}</div></div>
     <div class="card"><div class="lbl">异常后端数</div><div class="num">${rows.reduce((a, r) => a + Number(r.srv_down || 0), 0)}</div></div>
   </div>
+  ${ipBreakdown(state.ipTraffic || [],'入口 IP 流量 · 最近 '+state.trafficDays+' 天')}
   <div class="panel"><h3>每日流量趋势</h3>
   ${rows.length ? `<table>
     <thead><tr><th>日期</th><th>总流量</th><th>入站</th><th>出站</th><th>后端入站</th><th>后端出站</th><th>会话</th><th>服务器</th><th>异常后端</th><th>趋势</th></tr></thead>
@@ -423,10 +453,13 @@ let trafficRequest=0;
 async function loadDailyStatsQuiet(days) {
   const request=++trafficRequest;
   try {
-    const rows=await apiGet('/api/daily-stats?days='+days);
-    if (request===trafficRequest) state.dailyStats=rows;
+    const [rows,ips]=await Promise.all([
+      apiGet('/api/daily-stats?days='+days),
+      apiGet('/api/ip-traffic?days='+days).catch(()=>{ toast('IP 流量读取失败','err'); return []; })
+    ]);
+    if (request===trafficRequest) { state.dailyStats=rows; state.ipTraffic=ips; }
   } catch(e) {
-    if (request===trafficRequest) { state.dailyStats=[]; toast('流量统计读取失败','err'); }
+    if (request===trafficRequest) { state.dailyStats=[]; state.ipTraffic=[]; toast('流量统计读取失败','err'); }
   }
 }
 /* ---------------- 后端健康去抖展示 ----------------
