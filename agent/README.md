@@ -5,6 +5,7 @@
 探针模式的核心特征：**Agent 主动向中心面板发起出站连接**（长轮询），中心面板不需要能直连被管服务器，因此被管服务器无需开放额外端口、无需 SSH 授权给面板。
 
 - 零 npm 依赖，仅需 Node.js >= 18
+- 流量采集直接使用 Node.js 内置 Unix/TCP socket，不依赖 `socat` 或 `netcat`
 - 不修改 MySQL / MariaDB / `/etc/my.cnf` / `/etc/mysql/conf.d` / `/www/server/data`
 - 不触碰 Docker 容器、宝塔组件与已有服务
 - 未经中心面板下发任务，绝不修改本机 haproxy 配置
@@ -193,3 +194,6 @@ Token 已被使用过或超过 30 分钟有效期。回到面板该服务器详�
 
 **面板无法连接 Agent**
 面板无需连接 Agent，是 Agent 主动连面板。检查目标机的出站网络与面板端口（默认 8787）可达性。
+
+**服务器在线但流量显示“无数据”**
+Agent 会自动探测 `/run/haproxy/admin.sock`、`/var/run/haproxy/admin.sock`，以及 `127.0.0.1:1999`、`127.0.0.1:9999`。HAProxy 需要启用 `stats socket` 或 `stats bind`。新版 Agent 不需要额外安装 `socat` 或 `netcat`。

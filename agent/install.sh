@@ -205,6 +205,18 @@ if [ "$NODE_MAJOR" -lt 18 ] 2>/dev/null; then
   exit 1
 fi
 log "Node.js: $NODE_VER"
+log "流量采集使用 Node.js 内置 Unix/TCP socket，无需安装 socat 或 netcat"
+
+# 安装时给出 HAProxy 统计接口提示。Agent 会在运行时自动探测 Unix socket
+# 和常见 TCP stats 端口，缺少接口时只影响流量采集，不阻止 Agent 注册。
+if command -v haproxy >/dev/null 2>&1; then
+  if [ -S /run/haproxy/admin.sock ] || [ -S /var/run/haproxy/admin.sock ] || \
+     { command -v ss >/dev/null 2>&1 && ss -ltnH 2>/dev/null | grep -Eq '[.:]1999[[:space:]]|[.:]9999[[:space:]]'; }; then
+    log "已发现 HAProxy stats 接口"
+  else
+    log "提示：未发现 HAProxy stats socket，Agent 注册后会显示无流量数据，请在配置中启用 stats socket 或 stats bind" >&2
+  fi
+fi
 
 # ---- 下载 agent ----
 mkdir -p "$INSTALL_DIR" "$STATE_DIR"

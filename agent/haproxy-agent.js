@@ -26,7 +26,7 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.19.0';
+const AGENT_VERSION = '1.19.1';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -245,7 +245,7 @@ function trafficQueue(root, owner) {
 }
 
 if (require.main !== module) {
-  module.exports = { workerPid, parseDestinationStats, readDestinationStats, readStatUnix, detectHostIPv6, traffic443, trafficQueue, handleTask };
+  module.exports = { workerPid, parseDestinationStats, readDestinationStats, readStatUnix, readStatTcp, detectHostIPv6, traffic443, trafficQueue, handleTask };
   return;
 }
 
@@ -719,15 +719,9 @@ function rewriteUnitWithKey(key) {
 const STAT_SOCKETS = ['/run/haproxy/admin.sock', '/var/run/haproxy/admin.sock', '/run/haproxy.sock'];
 const STAT_TCP = ['127.0.0.1:1999', '127.0.0.1:9999'];
 
-function hasBin(cmd) {
-  try { execFileSync('sh', ['-c', 'command -v ' + cmd + ' >/dev/null 2>&1'], { stdio: 'ignore', timeout: 3000 }); return true; }
-  catch { return false; }
-}
-
-/** 通过 unix socket 读取 haproxy show stat */
-function readStatUnix(sock) {
+function readStatSocket(endpoint) {
   return new Promise(resolve => {
-    const socket=net.createConnection({path:sock});
+    const socket=net.createConnection(endpoint);
     let text='',settled=false,idle;
     const timeout=setTimeout(()=>finish(''),5000);
     function finish(value) {
@@ -751,17 +745,20 @@ function readStatUnix(sock) {
   });
 }
 
+/** 通过 unix socket 读取 haproxy show stat */
+function readStatUnix(sock) {
+  return readStatSocket({ path: sock });
+}
+
 /** 通过 TCP 读取 haproxy show stat */
-function readStatTcp(addr) {
-  if (!hasBin('nc')) return '';
-  const host = addr.split(':')[0];
-  const port = addr.split(':')[1];
-  const cmd = "printf 'show info;show stat\\n' | nc -w 5 " + host + " " + port;
-  try {
-    const out = execFileSync('sh', ['-c', cmd], { encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-    if (out && out.indexOf('pxname') !== -1) return out;
-  } catch { /* ignore */ }
-  return '';
+async function readStatTcp(addr) {
+  const split = String(addr).lastIndexOf(':');
+  if (split < 1) return '';
+  const host = String(addr).slice(0, split);
+  const port = Number(String(addr).slice(split + 1));
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return '';
+  const out = await readStatSocket({ host, port });
+  return out && out.indexOf('pxname') !== -1 ? out : '';
 }
 
 function numOf(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
@@ -861,7 +858,7 @@ async function collectStats(source = {}, config) {
       delete source.path;
       source.host = addr.split(':')[0];
       source.port = Number(addr.split(':')[1]);
-      text = readStatTcp(addr);
+      text = await readStatTcp(addr);
       if (text) break;
     }
   }
