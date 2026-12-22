@@ -23,9 +23,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const net = require('node:net');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.18.0';
+const AGENT_VERSION = '1.19.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -78,7 +79,7 @@ function parseDestinationStats(text) {
 
 function readDestinationStats(endpoint) {
   return new Promise(resolve => {
-    const socket = require('node:net').createConnection(endpoint);
+    const socket = net.createConnection(endpoint);
     let text = '';
     const timer = setTimeout(() => finish({ status:'error' }), 2500);
     function finish(value) {
@@ -244,7 +245,7 @@ function trafficQueue(root, owner) {
 }
 
 if (require.main !== module) {
-  module.exports = { workerPid, parseDestinationStats, readDestinationStats, detectHostIPv6, traffic443, trafficQueue, handleTask };
+  module.exports = { workerPid, parseDestinationStats, readDestinationStats, readStatUnix, detectHostIPv6, traffic443, trafficQueue, handleTask };
   return;
 }
 
@@ -725,22 +726,29 @@ function hasBin(cmd) {
 
 /** 通过 unix socket 读取 haproxy show stat */
 function readStatUnix(sock) {
-  const cmds = [];
-  if (hasBin('socat')) cmds.push("printf 'show info;show stat\\n' | socat -T5 - UNIX-CONNECT:" + sock);
-  if (hasBin('nc')) cmds.push("printf 'show info;show stat\\n' | nc -U -w 5 " + sock);
-  for (const c of cmds) {
-    try {
-      const out = execFileSync('sh', ['-c', c], { encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-      if (out && out.indexOf('pxname') !== -1) return out;
-    } catch (e) {
-      // socket 文件存在但拒绝连接 = haproxy 进程没在跑（常见于崩溃循环 / 启动超时）。
-      // 这种情况下再换一种工具重试也是白等，直接放弃。
-      if (/Connection refused|No such file or directory/i.test(String((e.stderr || '') + (e.stdout || '') + (e.message || '')))) {
-        return '';
-      }
+  return new Promise(resolve => {
+    const socket=net.createConnection({path:sock});
+    let text='',settled=false,idle;
+    const timeout=setTimeout(()=>finish(''),5000);
+    function finish(value) {
+      if(settled) return;
+      settled=true;
+      clearTimeout(timeout);
+      clearTimeout(idle);
+      socket.destroy();
+      resolve(value);
     }
-  }
-  return '';
+    socket.setEncoding('utf8');
+    socket.on('connect',()=>socket.write('show info;show stat\n'));
+    socket.on('data',chunk=>{
+      text+=chunk;
+      if(text.length>8*1024*1024) return finish('');
+      clearTimeout(idle);
+      idle=setTimeout(()=>finish(text),150);
+    });
+    socket.on('end',()=>finish(text));
+    socket.on('error',()=>finish(''));
+  });
 }
 
 /** 通过 TCP 读取 haproxy show stat */
@@ -840,12 +848,12 @@ function serverErrorCounts(r) {
  * （backend 名与 server 名排序不一致时很常见），因此这里采用两遍解析：
  *   第一遍建立 BACKEND 索引，第二遍再把 server 行回填进对应的 backend。
  */
-function collectStats(source = {}, config) {
+async function collectStats(source = {}, config) {
   let text = '';
   for (const sock of STAT_SOCKETS) {
     if (!fs.existsSync(sock)) continue;
     source.path = sock;
-    text = readStatUnix(sock);
+    text = await readStatUnix(sock);
     if (text) break;
   }
   if (!text) {
@@ -1165,7 +1173,7 @@ async function handleTask(task) {
     // Read-only health probe: hostname / haproxy version / config path / syntax check / traffic stats.
     const cfgPath = payload.config_path || detectConfigPath();
     const chk = checkSyntax(cfgPath);
-    const stats = collectStats();
+    const stats = await collectStats();
     return {
       hostname: os.hostname(),
       platform: os.platform() + ' ' + os.release(),
@@ -1333,7 +1341,7 @@ function capture(reason) {
     const config=readConfig(detectConfigPath());
     if (!config.ok) return;
     const source={};
-    const stats=collectStats(source,config.content);
+    const stats=await collectStats(source,config.content);
     if(!stats.ok) return;
     if(/\btable hp_panel_dst443\b/.test(config.content)) {
       try { stats.destinations=await readDestinationStats(source); }

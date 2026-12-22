@@ -107,7 +107,7 @@ async function run(){
 
   const agent=require('../agent/haproxy-agent');
   assert.equal(agent.workerPid('Name: HAProxy\nPid: 123\n# pxname,svname'),'123');
-  const base=new Date(Date.now()-86400000);
+  const base=new Date(Date.now()-2*86400000);
   base.setUTCHours(4,0,0,0);
   const stamp=i=>new Date(+base+i*15000).toISOString();
   const sample=(id,seq,n,pid='1',fail=false,ts=stamp(seq))=>p.saveStats(id,{
