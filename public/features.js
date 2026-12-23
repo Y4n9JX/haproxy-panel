@@ -481,7 +481,7 @@ window.versionDiff = async function (serverId, vid) {
 };
 
 window.versionRollback = async function (serverId, vid) {
-  if (!confirm(`回滚到配置版本 #${vid}？将改写远端 haproxy.cfg 并 reload（失败会自动回滚）。`)) return;
+  if (!confirm(`回滚到配置版本 #${vid}？内容相同会跳过。内容不同将校验、替换配置并重载，重载失败时会尝试恢复原文件。`)) return;
   try {
     const r = await apiPost('/api/servers/' + serverId + '/versions/' + vid + '/rollback', {});
     toast(r.message || '回滚成功', 'ok');

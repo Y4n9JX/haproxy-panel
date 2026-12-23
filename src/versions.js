@@ -17,7 +17,8 @@ function saveVersion(serverId, content, opts = {}) {
   const s = db.prepare('SELECT id,name,group_id FROM servers WHERE id = ?').get(serverId);
   if (!s) return null;
   const last = db.prepare('SELECT content FROM config_versions WHERE server_id = ? ORDER BY id DESC LIMIT 1').get(serverId);
-  if (last && last.content === content) return null; // 内容未变，不记新版本
+  // force=true 时不跳过重复内容：回滚等「动作」必须留痕，即使内容与上一版相同。
+  if (!opts.force && last && last.content === content) return null; // 内容未变，不记新版本
 
   db.prepare(`INSERT INTO config_versions (server_id,server_name,group_id,content,source,message,created_at)
               VALUES (?,?,?,?,?,?,?)`)

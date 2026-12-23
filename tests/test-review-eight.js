@@ -107,8 +107,13 @@ async function run(){
 
   const agent=require('../agent/haproxy-agent');
   assert.equal(agent.workerPid('Name: HAProxy\nPid: 123\n# pxname,svname'),'123');
-  const base=new Date(Date.now()-2*86400000);
-  base.setUTCHours(4,0,0,0);
+  // 样本时间必须基于测试启动时刻推算，不能锚定固定日历时刻：
+  // 旧实现 base=昨天04:00 UTC + setUTCHours(4) 会让「第二天」的样本落在未来
+  // （当前 UTC 时刻早于 04:00 时），saveStats 的未来防护必然拒绝 → 每天随机挂。
+  // 这里改为：base 取启动时刻往前 24h 再多退 15 分钟，并向下对齐到 15 分钟刻度。
+  // 保留原本验证的结构：15s 步进、跨天（day2 = base+86400000 起）。
+  // 额外余量保证所有样本（含跨天那批）严格早于当前时刻，不依赖容差窗口。
+  const base=new Date(Math.floor((Date.now()-86400000-15*60*1000)/(15*60*1000))*(15*60*1000));
   const stamp=i=>new Date(+base+i*15000).toISOString();
   const sample=(id,seq,n,pid='1',fail=false,ts=stamp(seq))=>p.saveStats(id,{
     ok:true,haproxy_pid:pid,entrance_status:'exact',backend_status:'exact',frontend_name:'tls',backend_names:['echo'],

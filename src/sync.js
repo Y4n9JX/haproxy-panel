@@ -1,4 +1,5 @@
 const { render } = require('./template');
+const { createHash } = require('node:crypto');
 const { db, now, uid, parseJson } = require('./db');
 const versions = require('./versions');
 const ssh = require('./ssh');
@@ -434,7 +435,8 @@ async function syncServer(serverId, opts = {}) {
     return {ok:true,skipped:true,message:'已停用、已移组或已关闭配置同步'};
   }
   if (publishing(serverId)) throw Error('正在写入配置，请勿重复提交');
-  const guard={held:false};
+  const held=modeOf(server)==='ssh' && !opts.dryRun;
+  if (held) sshPublishing.add(serverId);
   function fail(message,logged=false) {
     if (opts.dryRun) return;
     db.prepare("UPDATE servers SET last_status='error',updated_at=? WHERE id=? AND group_id=?")
@@ -444,7 +446,7 @@ async function syncServer(serverId, opts = {}) {
     catch(e) { console.error('[alert] 同步告警失败',e.message); }
   }
   try {
-    const result = await syncTarget(server,opts,guard);
+    const result = await syncTarget(server,opts);
     if (!result.ok) fail(result.error,true);
     return result;
   } catch (e) {
@@ -452,11 +454,11 @@ async function syncServer(serverId, opts = {}) {
     fail(e.message,e.syncLogged);
     throw e;
   } finally {
-    if(guard.held) sshPublishing.delete(serverId);
+    if(held) sshPublishing.delete(serverId);
   }
 }
 
-async function syncTarget(server,opts,guard) {
+async function syncTarget(server,opts) {
   const group = db.prepare('SELECT * FROM groups WHERE id = ?').get(server.group_id);
   if (modeOf(server) === 'probe') return probeSyncServer(server, group, opts);
   const rendered = renderConfig(group, server);
@@ -517,10 +519,7 @@ async function syncTarget(server,opts,guard) {
     if (!w.ok) throw Error('写入候选配置失败');
     const check=await ssh.sshCheckConfig(server,candidate);
     if (!check.ok) throw Error('候选配置校验失败，正式配置未变。'+check.output);
-    assertTarget(server);
-    if(publishing(server.id)) throw Error('正在写入配置，请勿重复提交');
-    sshPublishing.add(server.id);
-    guard.held=true;
+    assertSshTarget(server);
     if (backupOk) versions.saveVersion(server.id,current.content,{source:'before-sync',message:'同步前的远端配置'});
     const commit=await ssh.sshExec(server,`test ! -L ${file} && ${prepare} && mv -f ${temp} ${file}`);
     if (!commit.ok) throw Error('备份或原子替换失败，请检查路径及文件权限');
@@ -569,6 +568,133 @@ async function syncTarget(server,opts,guard) {
   return { ok: true, diff, backupPath, reloadMsg, localContent: local, ensureMsg };
 }
 
+// All SSH writers in this panel share one per-server lock. Never hold a SQLite
+// transaction across remote IO. Probe receipt handling stays on the original path.
+function assertSshTarget(server) {
+  assertTarget(server);
+  const row=db.prepare('SELECT * FROM servers WHERE id=?').get(server.id);
+  const keys=['host','ssh_port','username','auth_type','password_enc','key_path','config_path','service_name','reload_cmd'];
+  if (modeOf(row)!=='ssh' || keys.some(k=>row[k]!==server[k]))
+    throw Object.assign(Error('SSH 目标已变化，请重新确认'),{cancelled:true});
+}
+async function withSshWrite(server, fn) {
+  if (publishing(server.id)) throw Object.assign(Error('正在写入配置，请稍后再试'),{busy:true});
+  sshPublishing.add(server.id);
+  try { return await fn(); } finally { sshPublishing.delete(server.id); }
+}
+function uncertain(r) {
+  return !r || r.timedOut || r.spawnError || r.code===255 || r.code===-1 || r.code===null;
+}
+// Compare the snapshot to the initial read, then the live file to the snapshot
+// immediately before rename. Outside editors do not share the panel's lock.
+function rollbackPublishCommand({current,file,temp,marker,backup,restoreTmp}) {
+  const stage = `cp -p ${temp} ${marker} || exit 1`;
+  if (!current.ok) {
+    // A hard link never replaces an existing file. The finally block unlinks temp.
+    return `${stage}
+test ! -L ${file} && test ! -e ${file} || exit 73
+ln -T ${temp} ${file} || { test -e ${file} || test -L ${file} || exit 1; exit 73; }`;
+  }
+  const digest = createHash('sha256').update(current.content).digest('hex');
+  return `${stage}
+test ! -L ${file} && test -f ${file} || exit 73
+cp -p ${file} ${restoreTmp} || exit 1
+sum=$(sha256sum < ${restoreTmp}) || exit 1
+test "\${sum%% *}" = ${digest} || exit 73
+chown --reference=${restoreTmp} ${temp} && chmod --reference=${restoreTmp} ${temp} || exit 1
+mv -f ${restoreTmp} ${backup} || exit 1
+test ! -L ${file} && test -f ${file} && cmp -s ${backup} ${file} || exit 73
+mv -fT ${temp} ${file}`;
+}
+
+async function sshRollbackContent(server, target) {
+  const path=ssh.validateRemotePath(server.config_path);
+  if (!path || path!==server.config_path) throw Error('配置路径无效');
+  const file=ssh.shellQuote(path);
+  const candidate=path+'.rollback.'+uid();
+  const temp=ssh.shellQuote(candidate);
+  const backup=ssh.shellQuote(path+'.bak.'+uid());
+  const restoreTmp=ssh.shellQuote(path+'.restore.'+uid());
+  const marker=ssh.shellQuote(candidate+'.expected');
+  const current=await ssh.sshReadFileResult(server,path);
+  if (!current.ok && current.kind!=='not_found') throw Error('无法确认当前配置，已停止回滚');
+  assertSshTarget(server);
+  if (current.ok && current.content===target) return {skipped:true};
+  if (current.ok) versions.saveVersion(server.id,current.content,{source:'before-rollback',message:'回滚前的远端配置'});
+  try {
+    const w=await ssh.sshWriteFile(server,candidate,target);
+    if (!w.ok) throw Error('写入候选配置失败，正式配置未变');
+    const check=await ssh.sshCheckConfig(server,candidate);
+    if (!check.ok) throw Error('候选配置校验失败，正式配置未变。'+check.output);
+    assertSshTarget(server);
+    const commit=await ssh.sshExec(server,rollbackPublishCommand({current,file,temp,marker,backup,restoreTmp}));
+    if (commit.code===73) throw Object.assign(Error('远端配置已变化或无法确认一致，已取消回滚，请重新读取配置'),{cancelled:true});
+    if (!commit.ok) throw Error('备份或替换未确认，请核实远端配置');
+    const cmd=server.reload_cmd || `systemctl reload ${server.service_name || 'haproxy'}`;
+    const r=await ssh.sshExec(server,cmd).catch(()=>null);
+    if (!r?.ok) {
+      const restore=current.ok ? `cp -p ${backup} ${restoreTmp} && mv -f ${restoreTmp} ${file}` : `rm -f ${file}`;
+      const rr=await ssh.sshExec(server,`test ! -L ${file} && cmp -s ${marker} ${file} && ${restore}`).catch(()=>null);
+      const rolledBack=rr?.ok ? true : uncertain(rr) ? null : false;
+      const detail=rolledBack===true ? '配置已回滚（仅文件）' : rolledBack===false ? '文件恢复失败或已变化' : '文件恢复状态未知';
+      throw Object.assign(Error(`重载失败，${detail}，请核实运行状态`),{rolledBack});
+    }
+  } finally {
+    await ssh.sshExec(server,`rm -f ${temp} ${marker} ${restoreTmp}`).catch(()=>{});
+  }
+  return {skipped:false};
+}
+
+function skipRollback(server,message) {
+  const mode=modeOf(server);
+  const detail=(message || '回滚到指定版本')+'，远端文件内容相同，已跳过写入和重载';
+  logSync({serverId:server.id,serverName:server.name,groupId:server.group_id,
+    action:'rollback',status:'skipped',message:detail,changes:{mode}});
+  return {ok:true,mode,skipped:true,message:detail};
+}
+
+async function rollbackToVersion(server, target, opts={}) {
+  const mode=modeOf(server);
+  const reject=error=>({ok:false,mode,error,rolledBack:null,cancelled:true});
+  if (mode!=='ssh' || typeof target!=='string' || !target.trim()) return reject('无效 SSH 回滚请求');
+  if (publishing(server.id)) return reject('正在写入配置，请稍后再试');
+  return withSshWrite(server,async()=>{
+    const info={serverId:server.id,serverName:server.name,groupId:server.group_id,action:'rollback'};
+    let applied=false;
+    try {
+      assertSshTarget(server);
+      const result=await sshRollbackContent(server,target);
+      if (result.skipped) return skipRollback(server,opts.message);
+      applied=true;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        assertSshTarget(server);
+        const ts=now(),message=opts.message || '回滚到指定版本';
+        db.prepare("UPDATE servers SET last_config=?,last_config_at=?,last_sync_at=?,last_status='ok',updated_at=? WHERE id=?")
+          .run(target,ts,ts,ts,server.id);
+        if (!versions.saveVersion(server.id,target,{source:'rollback',message,force:true})) throw Error('版本未保存');
+        logSync({...info,status:'ok',message,changes:{mode}});
+        db.exec('COMMIT');
+      } catch(e) { db.exec('ROLLBACK'); throw e; }
+      return {ok:true,mode};
+    } catch(e) {
+      if (!applied && e.cancelled) {
+        logSync({...info,status:'skipped',message:e.message,changes:{mode,cancelled:true}});
+        return reject(e.message);
+      }
+      const rolledBack=e.rolledBack ?? null;
+      const message=applied ? '远端重载成功，但本地记账失败，请核实后再操作' : e.message;
+      try {
+        if (!e.cancelled) db.prepare("UPDATE servers SET last_status='error',updated_at=? WHERE id=? AND group_id=? AND management_mode='ssh' AND host=? AND config_path=?")
+          .run(now(),server.id,server.group_id,server.host,server.config_path);
+        logSync({...info,status:'error',message,changes:{mode,rolledBack,applied:applied || undefined}});
+        alert.syncFailure(server,message,false);
+      } catch(err) { console.error('[rollback] 记录失败:',err.message); }
+      return {ok:false,mode,error:message,rolledBack,applied:applied || undefined};
+    }
+  });
+}
+
 /** 批量同步一组内的所有服务器 */
 async function syncGroup(groupId, opts = {}) {
   const servers = db.prepare('SELECT * FROM servers WHERE group_id = ? AND enabled = 1 AND sync_enabled = 1').all(groupId);
@@ -610,7 +736,7 @@ async function syncAll(opts = {}) {
 }
 
 module.exports = {
-  assertTarget, publishing, renderConfig, buildContext, mergeVars, previewConfig,
+  rollbackToVersion, skipRollback, withSshWrite, assertTarget, publishing, renderConfig, buildContext, mergeVars, previewConfig,
   checkRemote, syncServer, syncGroup, syncAll, diffSummary, normalize, logSync,
   modeOf, probeCheckRemote, probeSyncServer, probeReadConfig, probeTestServer,
 };

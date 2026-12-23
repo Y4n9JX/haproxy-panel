@@ -464,6 +464,8 @@ route('POST', '/api/rules/render', async (req, res) => {
 
 route('DELETE', '/api/groups/:id', (req, res, p) => {
   const g = db.prepare('SELECT name FROM groups WHERE id = ?').get(p.id);
+  if (db.prepare('SELECT id FROM servers WHERE group_id=?').all(p.id).some(s=>sync.publishing(s.id)))
+    return json(res,409,{error:'正在写入配置，请稍后再删除'});
   audit(req, 'group_delete', { targetType: 'group', targetId: p.id, targetName: (g || {}).name || '', detail: '删除分组' });
   db.prepare('DELETE FROM groups WHERE id = ?').run(p.id);
   json(res, 200, { ok: true });
@@ -685,8 +687,7 @@ route('PUT', '/api/servers/:id', async (req, res, p) => {
   const b = await readBody(req);
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });
-  if ((b.group_id && b.group_id!==s.group_id || b.enabled===false || b.sync_enabled===false) && sync.publishing(s.id))
-    return json(res,409,{error:'正在写入配置，请稍后再移动或停用'});
+  if (sync.publishing(s.id)) return json(res,409,{error:'正在写入配置，请稍后再编辑'});
   // 导入远端配置作为分组模板（可选）
   let importResult = null;
   if (b.import_config && typeof b.template === 'string' && b.template.trim()) {
@@ -782,6 +783,7 @@ route('GET', '/api/stats/traffic', (req, res, p, url) => {
   json(res, 200, { group_id: gid || '', total: sum, items });
 });
 route('DELETE', '/api/servers/:id', (req, res, p) => {
+  if (sync.publishing(p.id)) return json(res,409,{error:'正在写入配置，请稍后再删除'});
   const s = db.prepare('SELECT name FROM servers WHERE id = ?').get(p.id);
   audit(req, 'server_delete', { targetType: 'server', targetId: p.id, targetName: (s || {}).name || '', detail: '删除服务器' });
   db.prepare('DELETE FROM servers WHERE id = ?').run(p.id);
@@ -897,11 +899,12 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
       });
     }
     // SSH 模式：直接远程执行
+    if (sync.publishing(s.id)) return json(res,409,{error:'正在写入配置，请稍后再试'});
     const svc = s.service_name || 'haproxy';
     const cmd = action === 'install'
       ? ('command -v haproxy >/dev/null 2>&1 || (apt-get update -y >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy) || yum install -y haproxy || dnf install -y haproxy || apk add --no-cache haproxy')
       : ('systemctl stop ' + svc + ' 2>&1; systemctl disable ' + svc + ' 2>&1; DEBIAN_FRONTEND=noninteractive apt-get remove -y haproxy 2>&1 || yum remove -y haproxy || dnf remove -y haproxy || apk del haproxy');
-    const out = await ssh.sshExec(s, cmd + ' 2>&1', { timeout: 600000 });
+    const out = await sync.withSshWrite(s,()=>ssh.sshExec(s, cmd + ' 2>&1', { timeout: 600000 }));
     const okFlag = !!out.ok;
     sync.logSync({
       serverId: s.id, serverName: s.name, groupId: s.group_id,
@@ -917,9 +920,9 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
 
 route('POST', '/api/servers/:id/reload', async (req, res, p) => {
   if (!requireAdmin(req, res)) return;
+  const b = await readBody(req).catch(() => ({}));
   const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'not found' });
-  const b = await readBody(req).catch(() => ({}));
   const graceful = b.graceful !== false;
   const mode = sync.modeOf(s);
   try {
@@ -952,9 +955,10 @@ route('POST', '/api/servers/:id/reload', async (req, res, p) => {
       return json(res, 200, { ok: true, message: r.message || '重载完成', graceful, service_state: r.service_state || '' });
     }
     // SSH 模式：直接远程执行 reload
+    if (sync.publishing(s.id)) return json(res,409,{error:'正在写入配置，请稍后再试'});
     const svc = s.service_name || 'haproxy';
     const cmd = s.reload_cmd || ('systemctl reload ' + svc);
-    const out = await ssh.sshExec(s, cmd + ' 2>&1', { timeout: 60000 });
+    const out = await sync.withSshWrite(s,()=>ssh.sshExec(s, cmd + ' 2>&1', { timeout: 60000 }));
     const okFlag = !!out.ok;
     sync.logSync({
       serverId: s.id, serverName: s.name, groupId: s.group_id,
@@ -1050,7 +1054,7 @@ route('POST', '/api/groups/:id/reload', async (req, res, p) => {
         });
       } else {
         const svc = s.service_name || 'haproxy';
-        const out = await ssh.sshExec(s, (s.reload_cmd || ('systemctl reload ' + svc)) + ' 2>&1', { timeout: 60000 });
+        const out = await sync.withSshWrite(s,()=>ssh.sshExec(s, (s.reload_cmd || ('systemctl reload ' + svc)) + ' 2>&1', { timeout: 60000 }));
         results.push({ id: s.id, server: s.name, ok: !!out.ok, message: String(out.stdout || out.stderr || '').slice(0, 200) });
       }
     } catch (e) { results.push({ id: s.id, server: s.name, ok: false, message: String(e.message) }); }
@@ -1139,8 +1143,8 @@ route('GET', '/api/versions/:vid', (req, res, p) => {
 
 route('GET', '/api/servers/:id/versions/:vid/diff', (req, res, p) => {
   const v = versions.getVersion(p.vid);
-  if (!v) return json(res, 404, { error: 'not found' });
-  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
+  if (!v || v.server_id!==p.id) return json(res, 404, { error: 'not found' });
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s || !s.last_config) return json(res,409,{error:'尚未采集配置，无法比较'});
   const current = s.last_config;
   const diff = sync.diffSummary(current, v.content || '');
@@ -1151,13 +1155,26 @@ route('GET', '/api/servers/:id/versions/:vid/diff', (req, res, p) => {
 route('POST', '/api/servers/:id/versions/:vid/rollback', async (req, res, p) => {
   if (!requireAdmin(req, res)) return;
   const v = versions.getVersion(p.vid);
-  if (!v) return json(res, 404, { error: 'not found' });
-  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(v.server_id);
+  if (!v || v.server_id!==p.id) return json(res, 404, { error: 'not found' });
+  const s = db.prepare('SELECT * FROM servers WHERE id = ?').get(p.id);
   if (!s) return json(res, 404, { error: 'server not found' });
   if (!s.enabled || !s.sync_enabled) return json(res,409,{error:'该服务器已关闭配置同步'});
   try {
+    const message='回滚到版本 #'+v.id;
+    const respondSkipped=r=>{
+      audit(req,'config_rollback',{targetType:'server',targetId:s.id,targetName:s.name,detail:r.message});
+      return json(res,200,r);
+    };
+    if (sync.modeOf(s)==='ssh') {
+      const r=await sync.rollbackToVersion(s,v.content,{message});
+      if (!r.ok) return json(res,r.cancelled?409:500,{error:r.error,rolled_back:r.rolledBack,applied:r.applied});
+      if (r.skipped) return respondSkipped(r);
+      audit(req,'config_rollback',{targetType:'server',targetId:s.id,targetName:s.name,detail:message});
+      return json(res,200,{ok:true,message,mode:'ssh'});
+    }
     const before = await sync.probeReadConfig(s,Number(process.env.PROBE_READ_TIMEOUT_MS || 20000),true);
     sync.assertTarget(s);
+    if (!before.missing && before.content===v.content) return respondSkipped(sync.skipRollback(s,message));
     versions.saveVersion(s.id,before.content,{source:'before-rollback',message:'回滚前的远端配置'});
     // 探针模式下最安全的做法是走 apply_config 任务：校验候选配置 + 替换 + reload
     const task = probe.createTask(s.id, 'apply_config', {
@@ -1321,7 +1338,7 @@ route('POST', '/api/servers/batch', async (req, res) => {
           });
         } else {
           const svc = s.service_name || 'haproxy';
-          const out = await ssh.sshExec(s, (s.reload_cmd || ('systemctl reload ' + svc)) + ' 2>&1', { timeout: 60000 });
+          const out = await sync.withSshWrite(s,()=>ssh.sshExec(s, (s.reload_cmd || ('systemctl reload ' + svc)) + ' 2>&1', { timeout: 60000 }));
           results.push({ id: s.id, server: s.name, ok: !!out.ok, message: String(out.stdout || out.stderr || '').slice(0, 200) });
         }
       } catch (e) { results.push({ id: s.id, server: s.name, ok: false, message: String(e.message) }); }

@@ -82,7 +82,8 @@ async function test(){
   console.log('PASS failed, missing or timed out environment checks and SSH candidate rejection');
 
   const cfg=path.join(root,'active.cfg');
-  fs.writeFileSync(cfg,'original',{mode:0o640});
+  fs.writeFileSync(cfg,'original');
+  fs.chmodSync(cfg,0o640); // File creation mode is filtered by the process umask.
   const task={kind:'apply_config',payload:{config_path:cfg,content:'candidate',reload:false,service_name:'haproxy'}};
   const prev=process.env.PATH;
   try {
