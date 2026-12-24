@@ -1673,6 +1673,8 @@ function qualityRows(cur) {
   return (cur.backends || []).filter(b=>scope.has(b.name)).map(b => {
     const rows = (b.servers || []).map(sv => {
       const q = sv.quality || {};
+      // stot/connect 包含失败的尝试。仅凭计数非零，无法区分未计时和亚毫秒建连。
+      const timed = q.ctime > 0 || q.ctime_max > 0 || sv.bout > 0;
       const st = sv.status || '';
       const hard = b.backend_abnormal || /DOWN|NOLB|MAINT/.test(st);
       const noCheck = !hard && /no\s*check/i.test(st);
@@ -1685,7 +1687,7 @@ function qualityRows(cur) {
         duration < 60 ? duration + ' 秒' : Math.floor(duration/60) + ' 分' + (duration%60 ? ' ' + duration%60 + ' 秒' : '钟');
       const details = [
         item('后端名称', b.name), item('服务器名称',sv.name), item('转发地址',addr),
-        item('最大建连耗时',ms(q.ctime_max)), item('平均排队耗时',ms(q.qtime)),
+        item('最大建连耗时',ms(timed ? q.ctime_max : null)), item('平均排队耗时',ms(q.qtime)),
         item('最近检查结果',noCheck ? '未启用检查' : [sv.check_status,sv.last_chk].filter(Boolean).join(' · ') || '—'),
         item('检查失败次数',count(q.chkfail)), item('转为离线次数',count(q.chkdown)),
         item('累计离线时长',q.downtime == null ? '—' : count(q.downtime) + ' 秒'),
@@ -1699,7 +1701,7 @@ function qualityRows(cur) {
         <td><button class="q-toggle" type="button" aria-expanded="false" data-key="${key}" title="${esc(sv.name)} · ${esc(addr)}">
           <span>${esc(sv.name)}</span><small>${esc(addr)}</small></button></td>
         <td><span class="tag ${cls}">${esc(label)}</span></td>
-        <td>${ms(q.ctime)}</td><td>${noCheck?'—':ms(q.check_duration)}</td>
+        <td>${ms(timed ? q.ctime : null)}</td><td>${noCheck?'—':ms(q.check_duration)}</td>
         <td>${count(sv.scur)}</td><td>${recent(q.recent_errors)}</td>
         <td>${recent(q.recent_retries)}</td><td>${range}</td></tr>
         <tr class="q-detail" hidden><td colspan="8"><div>
@@ -1775,7 +1777,7 @@ window.showTraffic = async function (id, initial = 'today') {
         <th scope="col">近期连接错误</th><th scope="col">近期重试</th><th scope="col">统计时长</th>
         </tr></thead><tbody></tbody>
       </table></div>
-      <div class="q-help">点击服务器名展开累计指标。— 表示没有可用数据，0 ms 为 HAProxy 毫秒精度读数。重试次数不能换算为丢包率。</div>
+      <div class="q-help">点击服务器名展开累计指标。— 表示缺少可用样本。未见回传且建连读数全为零时也显示 —。0 ms 为毫秒精度读数。重试次数不能换算为丢包率。</div>
     </section>
     <section data-pane="daily" hidden>${flowDays(d.flow)}</section>
   `, '<button class="btn" data-close>关闭</button>');
