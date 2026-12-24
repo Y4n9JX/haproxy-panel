@@ -552,7 +552,36 @@ function summarize(content) {
   };
 }
 
+// 只返回 443 统计中出现的名称和域名，不向统计接口传递 server 参数或配置原文。
+function qualityDomains(content, stats) {
+  if (!content || !stats?.backend_names?.length || !Array.isArray(stats.backends)) return [];
+  const { backends, rules, defaults } = parse(content);
+  const scope = new Set(stats.backend_names);
+  const frontends = new Set(String(stats.frontend_name || '').split(', '));
+  const domain = host => typeof host === 'string' && host.length <= 254 &&
+    /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}\.?$/i.test(host);
+  const names = new Map();
+  for (const r of rules) {
+    if (!r.enabled || r.criterion !== 'sni' || !frontends.has(r.frontend) || !scope.has(r.backend)) continue;
+    if (!names.has(r.backend)) names.set(r.backend, new Set());
+    for (const d of r.domains) if (domain(d.replace(/^\*\./, ''))) names.get(r.backend).add(d);
+  }
+  const fallback = new Set(defaults.filter(d => d.enabled && frontends.has(d.frontend)).map(d => d.backend));
+  return stats.backends.filter(b => scope.has(b.name)).map(b => {
+    const config = backends.get(b.name);
+    const origins = [];
+    if (config && !config.section.commented) {
+      const servers = new Map(config.servers.map(s => [s.name, s]));
+      for (const sv of b.servers || []) {
+        const s = servers.get(sv.name);
+        if (s && domain(s.host)) origins.push([sv.name, s.host]);
+      }
+    }
+    return { backend:b.name, sni:[...(names.get(b.name) || [])], fallback:fallback.has(b.name), origins };
+  });
+}
+
 module.exports = {
-  parse, render, summarize, slug,
+  parse, render, summarize, slug, qualityDomains,
   defaultServerName, defaultBackendName, defaultServerOptions,
 };

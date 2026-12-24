@@ -1664,14 +1664,20 @@ function checkedTag(up, total, unchecked) {
   return `<span class="tag" title="未启用健康检查的后端仍可转发，无法确认其健康状态">${label}</span>`;
 }
 
-function qualityRows(cur) {
+function qualityRows(cur, domains = []) {
+  const routes = new Map(domains.map(d => [d.backend, d]));
   const ms = n => Number.isFinite(n) ? fmtCount(n) + ' ms' : '—';
   const count = n => Number.isFinite(n) ? fmtCount(n) : '—';
   const recent = n => n > 0 ? `<b class="q-warn">${count(n)}</b>` : count(n);
   const item = (label,value) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`;
   const scope = new Set(cur.backend_names || []);
   return (cur.backends || []).filter(b=>scope.has(b.name)).map(b => {
+    const route = routes.get(b.name);
+    const origins = new Map(route?.origins);
+    const sni = route?.sni.join('、') || '';
+    const match = [sni && 'SNI ' + sni, route?.fallback && '默认回源'].filter(Boolean).join(' · ');
     const rows = (b.servers || []).map(sv => {
+      const origin = origins.get(sv.name);
       const q = sv.quality || {};
       // stot/connect 包含失败的尝试。仅凭计数非零，无法区分未计时和亚毫秒建连。
       const timed = q.ctime > 0 || q.ctime_max > 0 || sv.bout > 0;
@@ -1687,6 +1693,7 @@ function qualityRows(cur) {
         duration < 60 ? duration + ' 秒' : Math.floor(duration/60) + ' 分' + (duration%60 ? ' ' + duration%60 + ' 秒' : '钟');
       const details = [
         item('后端名称', b.name), item('服务器名称',sv.name), item('转发地址',addr),
+        item('入口 SNI',sni || (route?.fallback ? '默认回源' : '—')), item('回源域名',origin || '—'),
         item('最大建连耗时',ms(timed ? q.ctime_max : null)), item('平均排队耗时',ms(q.qtime)),
         item('最近检查结果',noCheck ? '未启用检查' : [sv.check_status,sv.last_chk].filter(Boolean).join(' · ') || '—'),
         item('检查失败次数',count(q.chkfail)), item('转为离线次数',count(q.chkdown)),
@@ -1698,8 +1705,10 @@ function qualityRows(cur) {
         item('HAProxy 状态', [st,...(sv.reasons || [])].join(' · ') || '—')
       ].join('');
       return `<tr class="q-server">
-        <td><button class="q-toggle" type="button" aria-expanded="false" data-key="${key}" title="${esc(sv.name)} · ${esc(addr)}">
-          <span>${esc(sv.name)}</span><small>${esc(addr)}</small></button></td>
+        <td><button class="q-toggle" type="button" aria-expanded="false" data-key="${key}" title="${esc([sv.name,origin,addr].filter(Boolean).join(' · '))}">
+          <span>${esc(sv.name)}</span>
+          ${origin ? `<small class="q-origin">回源 ${esc(origin)}</small>` : ''}
+          <small>${esc(addr)}</small></button></td>
         <td><span class="tag ${cls}">${esc(label)}</span></td>
         <td>${ms(timed ? q.ctime : null)}</td><td>${noCheck?'—':ms(q.check_duration)}</td>
         <td>${count(sv.scur)}</td><td>${recent(q.recent_errors)}</td>
@@ -1709,15 +1718,35 @@ function qualityRows(cur) {
           <dl>${details}</dl></div></td></tr>`;
     }).join('');
     return `<tr class="q-group"><td colspan="8"><div><strong>${esc(b.name)}</strong>
+      ${match ? `<span class="q-sni">${esc(match)}</span>` : ''}
       <span>累计收发 ${fmtBytes(b.bin+b.bout)}　累计会话 ${count(b.stot)}</span>
       ${b.backend_abnormal?'<span class="tag err">后端停用</span>':''}</div></td></tr>${rows}`;
   }).join('');
 }
 
+function setQualityDomains(modal, data) {
+  modal.domains = data.domains || [];
+  modal.domainsAt = data.domains_at || null;
+  modal.domainsScope = JSON.stringify(data.current?.backend_names);
+}
+
 function refreshQuality(modal, s) {
   const fresh = freshSample(s);
   const cur = fresh ? s.stats : null;
-  const stamp = JSON.stringify([s.stats_at, fresh]);
+  // 实时推送只更新运行指标。配置或后端列表变化时，单独刷新弹窗的域名映射。
+  const changed = modal.domainsAt !== (s.last_config_at || null) ||
+    modal.domainsScope !== JSON.stringify(cur?.backend_names);
+  if (cur && changed && !modal.loadingDomains) {
+    modal.loadingDomains = true;
+    apiGet('/api/servers/' + s.id + '/stats?limit=1').then(data => {
+      if (!modal.isConnected) return;
+      setQualityDomains(modal, data);
+      delete modal.dataset.stamp;
+      const latest = state.servers.find(x => x.id === s.id);
+      if (latest) refreshQuality(modal, latest);
+    }).catch(() => {}).finally(() => { modal.loadingDomains = false; });
+  }
+  const stamp = JSON.stringify([s.stats_at, fresh, changed]);
   if (modal.dataset.stamp === stamp) return;
   modal.dataset.stamp = stamp;
   const pane = modal.querySelector('[data-pane="quality"]');
@@ -1725,7 +1754,7 @@ function refreshQuality(modal, s) {
   const expanded = new Set([...pane.querySelectorAll('[aria-expanded="true"]')].map(b=>b.dataset.key));
   const focusKey = pane.contains(document.activeElement) && document.activeElement.dataset.key;
   const {scrollTop,scrollLeft} = scroller;
-  const rows = cur ? qualityRows(cur) : '';
+  const rows = cur ? qualityRows(cur, changed ? [] : modal.domains) : '';
   pane.querySelector('.q-note').textContent = !cur ? '暂无有效实时采样，已隐藏旧健康状态' :
     !rows ? '暂无可归属到 443 入口的 SNI 后端' :
     !cur.backends.some(b=>b.servers?.some(sv=>sv.quality)) ? '当前 Agent 未上报连接质量，请升级至 1.20.0 或以上。' :
@@ -1771,7 +1800,7 @@ window.showTraffic = async function (id, initial = 'today') {
     <section data-pane="quality" hidden>
       <div class="q-sample"></div><p class="q-note"></p>
       <div class="flow-scroll" tabindex="0" aria-label="后端连接质量"><table class="q-table">
-        <thead><tr><th scope="col">后端服务器 · 转发地址</th><th scope="col">健康状态</th>
+        <thead><tr><th scope="col">后端服务器 · 回源域名 / IP</th><th scope="col">健康状态</th>
         <th scope="col" title="HAProxy 最近最多 1024 次业务样本的平均建连时间">平均建连</th>
         <th scope="col">检查耗时</th><th scope="col">当前会话</th>
         <th scope="col">近期连接错误</th><th scope="col">近期重试</th><th scope="col">统计时长</th>
@@ -1801,7 +1830,8 @@ window.showTraffic = async function (id, initial = 'today') {
     btn.setAttribute('aria-expanded',String(!detail.hidden));
   });
   select(initial);
-  refreshQuality(modal, {...s,stats_at:d.current_at,stats:d.current,health:null});
+  setQualityDomains(modal, d);
+  refreshQuality(modal, {...s,last_config_at:d.domains_at,stats_at:d.current_at,stats:d.current,health:null});
 };
 
 

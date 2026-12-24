@@ -538,7 +538,7 @@ function num(v) {
 }
 
 function getStats(serverId, limit) {
-  const s = db.prepare('SELECT stats_json, stats_at FROM servers WHERE id = ?').get(serverId);
+  const s = db.prepare('SELECT stats_json, stats_at, last_config, last_config_at FROM servers WHERE id = ?').get(serverId);
   // 全部历史（最多 2000 条，用于近期曲线）
   const all = db.prepare('SELECT ts,in_bytes,out_bytes,be_in_bytes,be_out_bytes,sessions,current_sess,srv_up,srv_down,srv_total FROM server_stats WHERE server_id = ? ORDER BY id DESC LIMIT 2000')
     .all(serverId);
@@ -546,8 +546,11 @@ function getStats(serverId, limit) {
   const lim = Math.min(Number(limit) || 120, 2000);
   const history = asc.slice(Math.max(0, asc.length - lim));
   const daily = db.prepare('SELECT *,day AS date FROM daily_stats WHERE server_id=? ORDER BY day DESC LIMIT 365').all(serverId);
+  const current = parseJson(s && s.stats_json, null);
   return {
-    current: parseJson(s && s.stats_json, null),
+    current,
+    domains: require('./rules').qualityDomains(s?.last_config, current),
+    domains_at: s?.last_config_at || null,
     current_at: (s && s.stats_at) || null,
     ip_today: require('./ip-traffic').summary(db,1,serverId),
     flow: require('./ip-traffic').report(db,365,serverId),

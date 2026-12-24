@@ -39,6 +39,36 @@ assert.equal(sample(375,100,'8','b')[0].recent_errors,undefined);
 assert.equal(sample(450,101,'8','b')[0].recent_errors,undefined);
 assert.equal(sample(445,102,'8','b')[0].recent_errors,undefined);
 
+const config = `frontend tls
+  acl match req.ssl_sni -i www.example.com api.example.com
+  use_backend web if match
+  default_backend fallback
+frontend other
+  acl unrelated req.ssl_sni -i wrong.example.com
+  use_backend web if unrelated
+backend web
+  server s origin.example.net:1234 check inter 5s
+  server second second.example.net:1234
+  server ipv4 192.0.2.1:1234
+  server ipv6 [2001:db8::1]:1234
+  # server old disabled.example.net:1234
+backend fallback
+  server s fallback.example.net:443
+backend hidden
+  server s hidden.example.net:443`;
+const snapshot = {frontend_name:'tls',backend_names:['web','fallback'],backends:[
+  {name:'web',servers:['s','second','ipv4','ipv6','old'].map(name=>({name}))},
+  {name:'fallback',servers:[{name:'s'}]},
+  {name:'hidden',servers:[{name:'s'}]},
+]};
+const {qualityDomains}=require('../src/rules');
+const domains=qualityDomains(config,snapshot);
+assert.deepEqual(domains,[
+  {backend:'web',sni:['www.example.com','api.example.com'],fallback:false,origins:[['s','origin.example.net'],['second','second.example.net']]},
+  {backend:'fallback',sni:[],fallback:true,origins:[['s','fallback.example.net']]},
+]);
+assert.deepEqual(qualityDomains('',snapshot),[]);
+
 process.env.DATA_DIR=fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'hp-quality-'));
 const {db,now}=require('../src/db');
 const probe=require('../src/probe');
@@ -47,6 +77,11 @@ try {
   db.prepare("INSERT INTO servers(id,name,group_id,host,username,created_at,updated_at) VALUES('s','dual','g','local','',?,?)").run(now(),now());
   probe.saveStats('s',{srv_total:1,backends:[{name:'a',servers:[{name:'s',status:'UP',quality:a}]}]});
   assert.deepEqual(probe.getStats('s',1).current.backends[0].servers[0].quality,a);
+  db.prepare("UPDATE servers SET last_config=?,last_config_at=?,stats_json=? WHERE id='s'").run(config,now(),JSON.stringify(snapshot));
+  const result=probe.getStats('s',1);
+  assert.deepEqual(result.domains,domains);
+  assert.ok(result.domains_at);
+  assert.doesNotMatch(JSON.stringify(result),/check inter|hidden\.example|wrong\.example/);
 } finally {
   db.close();
   fs.rmSync(process.env.DATA_DIR,{recursive:true,force:true});
@@ -76,3 +111,11 @@ assert.match(ui.qualityRows(cur),/<td>0 ms<\/td>/);
 delete server.quality;
 assert.doesNotMatch(ui.qualityRows(cur),/0 ms|undefined|NaN/);
 console.log('PASS quality view scopes 443 servers and distinguishes missing checks and legacy agents');
+
+const annotated=ui.qualityRows(snapshot,domains);
+assert.match(annotated,/SNI www\.example\.com、api\.example\.com/);
+assert.match(annotated,/回源 origin\.example\.net/);
+assert.match(annotated,/默认回源/);
+assert.equal((annotated.match(/class="q-origin"/g)||[]).length,3);
+assert.doesNotMatch(ui.qualityRows(snapshot),/class="q-origin"/);
+console.log('PASS scoped SNI, named backend origins, fallback, IP literals and missing config');
