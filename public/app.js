@@ -248,9 +248,9 @@ function healthTag(st) {
     return '<span class="tag err" title="' + esc(tip || (down + ' 个后端 DOWN')) + '">异常 ' + up + '/' + total + (abn.length ? ' ⚠' + abn.length : '') + '</span>';
   }
   if (warn.length) {
-    return '<span class="tag warn" title="' + esc(wtip) + '">正常 ' + up + '/' + total + ' ⚠' + warn.length + '</span>';
+    return '<span class="tag warn" title="' + esc(wtip) + '">检查告警 ' + warn.length + '</span>';
   }
-  return '<span class="tag ok" title="全部后端 UP">正常 ' + up + '/' + total + '</span>';
+  return checkedTag(up,total,uncheckedCount(st));
 }
 
 /** 从统计快照中提取所有异常后端（跨 backend 汇总） */
@@ -349,6 +349,12 @@ function render() {
   else if (v === 'alerts') root.innerHTML = viewAlerts();
   else if (v === 'audit') root.innerHTML = viewAudit();
   bindView();
+  const modal = $('#modal-root .traffic-modal');
+  if (modal) {
+    const s = state.servers.find(x=>x.id===modal.dataset.server);
+    if (s) refreshQuality(modal,s);
+    else closeModal();
+  }
 }
 
 function viewOverview() {
@@ -473,7 +479,7 @@ function serverRowHtml(s) {
           : agentTag(s)}</td>
       <td style="white-space:nowrap">${flowCell(s)}</td>
       <td style="white-space:nowrap">${flowCell(s,true)}</td>
-      <td>${(window.healthTagDebounced ? healthTagDebounced(s) : healthTag(s.stats))}<div><button class="btn sm" onclick="showTraffic('${s.id}')">详情</button></div></td>
+      <td>${(window.healthTagDebounced ? healthTagDebounced(s) : healthTag(s.stats))}<div><button class="btn sm" onclick="showTraffic('${s.id}','quality')">详情</button></div></td>
       <td class="mono" style="color:var(--fg2)">${esc(s.config_path)}</td>
       <td>${s.last_status ? statusTag(s.last_status) : '<span class="tag">未同步</span>'}</td>
       <td style="color:var(--fg2)">${fmtTime(s.last_sync_at)}</td>
@@ -503,7 +509,7 @@ function liveHealth(s) {
   return (s.online ?? (s.agent_status==='online')) && (!s.last_seen || Date.now()-Date.parse(s.last_seen)<=Number(s.offline_after_ms || 180000));
 }
 function groupSummary(ss) {
-  let inB = 0, outB = 0, bIn = 0, bOut = 0, online = 0, up = 0, down = 0, total = 0;
+  let inB = 0, outB = 0, bIn = 0, bOut = 0, online = 0, up = 0, down = 0, total = 0, unchecked = 0;
   ss.forEach(s => {
     const st = s.stats || {};
     inB += Number(st.in_bytes || 0); outB += Number(st.out_bytes || 0);
@@ -511,9 +517,10 @@ function groupSummary(ss) {
     if (!liveHealth(s)) return;
     online++;
     if (!freshSample(s)) return;
+    unchecked += uncheckedCount(st);
     up += Number(st.srv_up || 0); down += Number(st.srv_down || 0); total += Number(st.srv_total || 0);
   });
-  return { inB, outB, bIn, bOut, online, up, down, total, count: ss.length };
+  return { inB, outB, bIn, bOut, online, up, down, total, unchecked, count: ss.length };
 }
 
 function viewServers() {
@@ -543,7 +550,7 @@ function viewServers() {
     const health = sum.total
       ? (sum.down > 0
           ? `<span class="tag err">异常 ${sum.up}/${sum.total}</span>`
-          : `<span class="tag ok">正常 ${sum.up}/${sum.total}</span>`)
+          : checkedTag(sum.up,sum.total,sum.unchecked))
       : '<span class="tag">无数据</span>';
     return `
     <tbody class="${open ? 'grp-open' : 'grp-closed'}">
@@ -1645,84 +1652,156 @@ window.renameServer = async function (id) {
   input.onkeydown = e => { if (e.key === 'Enter') save(); };
 };
 
-window.showTraffic = async function (id) {
+
+function uncheckedCount(stats) {
+  return (stats?.backends || []).reduce((n,b) => n + (b.servers || [])
+    .filter(s=>/no\s*check/i.test(s.status) && !s.abnormal).length, 0);
+}
+
+function checkedTag(up, total, unchecked) {
+  if (!unchecked) return `<span class="tag ok">正常 ${up}/${total}</span>`;
+  const label = unchecked === total ? '未启用检查' : `已通过 ${up-unchecked} · 未检查 ${unchecked}`;
+  return `<span class="tag" title="未启用健康检查的后端仍可转发，无法确认其健康状态">${label}</span>`;
+}
+
+function qualityRows(cur) {
+  const ms = n => Number.isFinite(n) ? fmtCount(n) + ' ms' : '—';
+  const count = n => Number.isFinite(n) ? fmtCount(n) : '—';
+  const recent = n => n > 0 ? `<b class="q-warn">${count(n)}</b>` : count(n);
+  const item = (label,value) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`;
+  const scope = new Set(cur.backend_names || []);
+  return (cur.backends || []).filter(b=>scope.has(b.name)).map(b => {
+    const rows = (b.servers || []).map(sv => {
+      const q = sv.quality || {};
+      const st = sv.status || '';
+      const hard = b.backend_abnormal || /DOWN|NOLB|MAINT/.test(st);
+      const noCheck = !hard && /no\s*check/i.test(st);
+      const cls = hard || sv.abnormal ? 'err' : sv.warning ? 'warn' : /^UP/.test(st) ? 'ok' : '';
+      const label = b.backend_abnormal ? '后端停用' : noCheck ? '未启用检查' : sv.warning ? '检查告警' : st || '未知';
+      const addr = sv.addr || (sv.srv_port ? ':' + sv.srv_port : '—');
+      const key = esc(JSON.stringify([b.name,sv.name,addr]));
+      const duration = Number.isFinite(q.window_seconds) ? q.window_seconds : null;
+      const range = duration == null ? (sv.quality ? '等待采样' : '—') :
+        duration < 60 ? duration + ' 秒' : Math.floor(duration/60) + ' 分' + (duration%60 ? ' ' + duration%60 + ' 秒' : '钟');
+      const details = [
+        item('后端名称', b.name), item('服务器名称',sv.name), item('转发地址',addr),
+        item('最大建连耗时',ms(q.ctime_max)), item('平均排队耗时',ms(q.qtime)),
+        item('最近检查结果',noCheck ? '未启用检查' : [sv.check_status,sv.last_chk].filter(Boolean).join(' · ') || '—'),
+        item('检查失败次数',count(q.chkfail)), item('转为离线次数',count(q.chkdown)),
+        item('累计离线时长',q.downtime == null ? '—' : count(q.downtime) + ' 秒'),
+        item('连接错误次数',count(sv.quality ? q.econ : sv.econ)), item('连接重试次数',count(q.wretr)),
+        item('响应错误次数',count(sv.eresp)), item('请求错误次数',count(sv.ereq)),
+        item('拒绝请求次数',count(sv.dreq)), item('拒绝连接次数',count(sv.dcon)),
+        item('累计会话',count(sv.stot)), item('累计收发',fmtBytes(sv.bin + sv.bout)),
+        item('HAProxy 状态', [st,...(sv.reasons || [])].join(' · ') || '—')
+      ].join('');
+      return `<tr class="q-server">
+        <td><button class="q-toggle" type="button" aria-expanded="false" data-key="${key}" title="${esc(sv.name)} · ${esc(addr)}">
+          <span>${esc(sv.name)}</span><small>${esc(addr)}</small></button></td>
+        <td><span class="tag ${cls}">${esc(label)}</span></td>
+        <td>${ms(q.ctime)}</td><td>${noCheck?'—':ms(q.check_duration)}</td>
+        <td>${count(sv.scur)}</td><td>${recent(q.recent_errors)}</td>
+        <td>${recent(q.recent_retries)}</td><td>${range}</td></tr>
+        <tr class="q-detail" hidden><td colspan="8"><div>
+          <strong>运行累计与最近检查</strong> · 重载或重置计数后重新统计
+          <dl>${details}</dl></div></td></tr>`;
+    }).join('');
+    return `<tr class="q-group"><td colspan="8"><div><strong>${esc(b.name)}</strong>
+      <span>累计收发 ${fmtBytes(b.bin+b.bout)}　累计会话 ${count(b.stot)}</span>
+      ${b.backend_abnormal?'<span class="tag err">后端停用</span>':''}</div></td></tr>${rows}`;
+  }).join('');
+}
+
+function refreshQuality(modal, s) {
+  const fresh = freshSample(s);
+  const cur = fresh ? s.stats : null;
+  const stamp = JSON.stringify([s.stats_at, fresh]);
+  if (modal.dataset.stamp === stamp) return;
+  modal.dataset.stamp = stamp;
+  const pane = modal.querySelector('[data-pane="quality"]');
+  const scroller = pane.querySelector('.flow-scroll');
+  const expanded = new Set([...pane.querySelectorAll('[aria-expanded="true"]')].map(b=>b.dataset.key));
+  const focusKey = pane.contains(document.activeElement) && document.activeElement.dataset.key;
+  const {scrollTop,scrollLeft} = scroller;
+  const rows = cur ? qualityRows(cur) : '';
+  pane.querySelector('.q-note').textContent = !cur ? '暂无有效实时采样，已隐藏旧健康状态' :
+    !rows ? '暂无可归属到 443 入口的 SNI 后端' :
+    !cur.backends.some(b=>b.servers?.some(sv=>sv.quality)) ? '当前 Agent 未上报连接质量，请升级至 1.20.0 或以上。' :
+    '平均建连取自实际业务，检查耗时取自最近一次健康检查。错误和重试按最近 5 分钟内的有效采样计算。';
+  scroller.hidden = !rows;
+  scroller.querySelector('tbody').innerHTML = rows;
+  for (const btn of pane.querySelectorAll('.q-toggle')) {
+    if (expanded.has(btn.dataset.key)) {
+      btn.setAttribute('aria-expanded','true');
+      btn.closest('tr').nextElementSibling.hidden = false;
+    }
+    if (btn.dataset.key === focusKey) btn.focus({preventScroll:true});
+  }
+  scroller.scrollTop = scrollTop;
+  scroller.scrollLeft = scrollLeft;
+  pane.querySelector('.q-sample').textContent = '最近采样 ' + fmtTime(s.stats_at) +
+    (cur ? '　入口当前连接 ' + fmtCount(cur.current_sessions) + '　累计会话 ' + fmtCount(cur.sessions) : '');
+}
+
+window.showTraffic = async function (id, initial = 'today') {
   const s = state.servers.find(x => x.id === id);
-  openModal('流量统计 · ' + (s ? s.name : ''), '<div class="loading">加载中…</div>');
+  if (!s) return;
+  const loading = openModal('流量统计 · ' + s.name, '<div class="loading">加载中…</div>');
   let d;
   try { d = await apiGet('/api/servers/' + id + '/stats?limit=60'); }
-  catch (e) { openModal('流量统计', '<div class="hint">加载失败：' + esc(e.message) + '</div>'); return; }
-  const cur = freshSample({...s,stats_at:d.current_at,health:null}) ? d.current : null;
-  const bes = (cur?.backends || []).filter(b=>cur.backend_names?.includes(b.name));
-
-  // 异常后端徽标
-  const abnBadge = (b) => {
-    let out = '';
-    const n = Number(b.abnormal_count || 0);
-    if (n) {
-      out += ' <span class="tag err" title="' + esc((b.abnormal || []).map(a => a.name + ': ' + (a.reasons || []).join(',')).join('\n')) + '">⚠ ' + n + ' 个异常</span>';
-    }
-    const wn = Number(b.warning_count || 0);
-    if (wn) {
-      out += ' <span class="tag warn" title="' + esc((b.warning || []).map(a => a.name + ': ' + (a.reasons || []).join(',')).join('\n')) + '">⚠ ' + wn + ' 个告警</span>';
-    }
-    return out;
-  };
-
-  const beRows = bes.map(b => {
-    const servers = (b.servers || []).map(sv => {
-      const st = String(sv.status || '');
-      const noCheck = /no\s*check/i.test(st);
-      // 未配置健康检查（no check）属于正常在线，只是没有检查数据
-      const cls = noCheck ? 'ok' : (st.indexOf('UP') !== -1 ? 'ok' : (st.indexOf('DOWN') !== -1 ? 'err' : 'warn'));
-      const stText = noCheck ? '正常(无检查)' : (st || '-');
-      const reasons = sv.reasons || [];
-      const abnTag = sv.abnormal
-        ? ' <span class="tag err" title="' + esc(reasons.join(', ')) + '">异常</span>'
-        : (sv.warning ? ' <span class="tag warn" title="' + esc(reasons.join(', ')) + '">告警</span>' : '');
-      const reasonText = reasons.length ? ' <span class="hint">' + esc(reasons.join(' / ')) + '</span>' : '';
-      const errCount = Number(sv.errors || 0);
-      const errText = errCount > 0 ? ' <span class="hint" title="haproxy 开机以来的累计错误数，仅供参考">累计错误 ' + errCount + '</span>' : '';
-      const addr = sv.addr || '';
-      const addrText = addr ? addr : (sv.srv_port ? ':' + sv.srv_port : '-');
-      return `<tr>
-        <td class="mono">${esc(sv.name)}${abnTag}</td>
-        <td class="mono" title="${esc(addrText)}">${esc(addrText)}</td>
-        <td><span class="tag ${cls}">${esc(stText)}</span></td>
-        <td class="mono">${esc(sv.check_status || '-')}</td>
-        <td class="mono">${esc(sv.last_chk || '-')}</td>
-        <td class="mono">${fmtBytes(sv.bin+sv.bout)}</td>
-        <td class="mono">${Number(sv.ereq || 0)}/${Number(sv.econ || 0)}/${Number(sv.eresp || 0)}${reasonText}${errText}</td>
-        <td class="mono">${Number(sv.dreq || 0)}/${Number(sv.dcon || 0)}</td>
-      </tr>`;
-    }).join('');
-    const abn = (b.abnormal || []);
-    const beAbnTag = b.backend_abnormal ? ' <span class="tag err" title="该后端整体被停用(MAINT/DOWN/NOLB)">后端停用</span>' : '';
-    const abnRows = abn.length
-      ? '<tr><td colspan="8" style="background:var(--bg2);color:var(--err)">异常后端：' +
-          esc(abn.map(a => a.name + '(' + (a.reasons || []).join(',') + ')').join('  ')) + '</td></tr>'
-      : '';
-    const updown = Number(b.srv_up || 0) + '/' + Number(b.srv_total || 0);
-    return `<tr><td colspan="8" style="background:var(--bg2);padding-top:10px">
-        <b class="mono">${esc(b.name)}</b>${abnBadge(b)}${beAbnTag} <span class="hint">UP ${updown} / 收发 ${fmtBytes(b.bin+b.bout)} / 会话 ${Number(b.stot || 0)}</span>
-      </td></tr>
-      ${servers || '<tr><td colspan="8" class="hint">（暂无后端服务器）</td></tr>'}
-      ${abnRows}`;
-  }).join('');
-
-  const flow=d.flow_today || {};
-  openModal('流量统计 · ' + (d.server_name || s.name), `
-    ${flowCards(flow)}
-    <p class="hint">香港时间 · 今日上传从用户流向后端，下载从后端返回用户。入口与后端分别计量，两段无需相加。</p>
-    ${backendTable(flow.backends,'今日各后端总流量')}
-    ${flowDays(d.flow)}
-    <div class="hint">最近采样 ${esc(fmtTime(d.current_at))} · 当前连接 ${s.online&&cur?fmtCount(cur.current_sessions):'—'} · 累计会话 ${cur?fmtCount(cur.sessions):'—'}</div>
-    <div class="panel"><h3>SNI 后端健康与运行累计</h3>
-      ${!cur?'<div class="hint">暂无有效实时采样，已隐藏旧健康状态</div>':''}
-      <table><thead><tr><th>后端服务器</th><th>转发到</th><th>状态</th><th>检查</th><th>上次检查</th><th>收发合计</th><th>请求错误(e/e/r)</th><th>限流(dreq/dcon)</th></tr></thead>
-      <tbody>${beRows || '<tr><td colspan="8" class="hint">暂无数据</td></tr>'}</tbody></table>
+  catch (e) {
+    if (loading.isConnected) openModal('流量统计', '<div class="hint">加载失败：' + esc(e.message) + '</div>');
+    return;
+  }
+  if (!loading.isConnected) return;
+  const flow = d.flow_today || {};
+  const modal = openModal('流量统计 · ' + (d.server_name || s.name), `
+    <div class="traffic-tabs">
+      <button type="button" class="tab" data-tab="today">今日流量</button>
+      <button type="button" class="tab" data-tab="quality">后端连接质量</button>
+      <button type="button" class="tab" data-tab="daily">每日流量</button>
     </div>
+    <section data-pane="today" hidden>
+      ${flowCards(flow)}
+      <p class="hint">香港时间 · 上传从用户流向后端，下载从后端返回用户。入口与后端分别计量，两段无需相加。</p>
+      ${backendTable(flow.backends,'今日各后端总流量')}
+    </section>
+    <section data-pane="quality" hidden>
+      <div class="q-sample"></div><p class="q-note"></p>
+      <div class="flow-scroll" tabindex="0" aria-label="后端连接质量"><table class="q-table">
+        <thead><tr><th scope="col">后端服务器 · 转发地址</th><th scope="col">健康状态</th>
+        <th scope="col" title="HAProxy 最近最多 1024 次业务样本的平均建连时间">平均建连</th>
+        <th scope="col">检查耗时</th><th scope="col">当前会话</th>
+        <th scope="col">近期连接错误</th><th scope="col">近期重试</th><th scope="col">统计时长</th>
+        </tr></thead><tbody></tbody>
+      </table></div>
+      <div class="q-help">点击服务器名展开累计指标。— 表示没有可用数据，0 ms 为 HAProxy 毫秒精度读数。重试次数不能换算为丢包率。</div>
+    </section>
+    <section data-pane="daily" hidden>${flowDays(d.flow)}</section>
   `, '<button class="btn" data-close>关闭</button>');
+  modal.classList.add('traffic-modal');
+  modal.dataset.server = id;
+  const select = tab => {
+    for (const btn of modal.querySelectorAll('[data-tab]')) {
+      btn.classList.toggle('active',btn.dataset.tab === tab);
+      btn.setAttribute('aria-pressed',String(btn.dataset.tab === tab));
+    }
+    for (const p of modal.querySelectorAll('[data-pane]')) p.hidden = p.dataset.pane !== tab;
+    modal.querySelector('.modal-body').scrollTop = 0;
+  };
+  modal.addEventListener('click', e=>{
+    const tab = e.target.closest('[data-tab]');
+    if (tab) select(tab.dataset.tab);
+    const btn = e.target.closest('.q-toggle');
+    if (!btn) return;
+    const detail = btn.closest('tr').nextElementSibling;
+    detail.hidden = !detail.hidden;
+    btn.setAttribute('aria-expanded',String(!detail.hidden));
+  });
+  select(initial);
+  refreshQuality(modal, {...s,stats_at:d.current_at,stats:d.current,health:null});
 };
+
 
 /* ============ topbar user ============ */
 function updateTopbar() {

@@ -26,7 +26,7 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.19.1';
+const AGENT_VERSION = '1.20.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -245,7 +245,7 @@ function trafficQueue(root, owner) {
 }
 
 if (require.main !== module) {
-  module.exports = { workerPid, parseDestinationStats, readDestinationStats, readStatUnix, readStatTcp, detectHostIPv6, traffic443, trafficQueue, handleTask };
+  module.exports = { parseStatCsv, serverQuality, qualityWindow, workerPid, parseDestinationStats, readDestinationStats, readStatUnix, readStatTcp, detectHostIPv6, traffic443, trafficQueue, handleTask };
   return;
 }
 
@@ -833,6 +833,56 @@ function serverAbnormalReasons(r) {
   return reasons;
 }
 
+// 空列、缺列、负数都表示无有效样本。保留 HAProxy 原生毫秒精度的 0。
+function serverQuality(r) {
+  const read = key => {
+    const raw = String(r[key] ?? '').trim();
+    return /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+  };
+  const hasTraffic = read('stot') > 0 || read('connect') > 0;
+  const checked = !isNoCheck(r.status);
+  return {
+    ctime: hasTraffic ? read('ctime') : null,
+    ctime_max: hasTraffic ? read('ctime_max') : null,
+    qtime: hasTraffic ? read('qtime') : null,
+    check_duration: checked && r.check_status ? read('check_duration') : null,
+    chkfail: checked ? read('chkfail') : null,
+    chkdown: checked ? read('chkdown') : null,
+    downtime: checked ? read('downtime') : null,
+    econ: read('econ'), wretr: read('wretr'),
+  };
+}
+
+// 只保留本机最近五分钟的原始计数，不把历史累计误算成近期增量。
+// 仅在定时采样链中更新，诊断请求不会缩短窗口。重载或丢失基线时重新积累。
+function qualityWindow() {
+  let history = new Map();
+  return stats => {
+    const now = Date.parse(stats.ts);
+    const next = new Map();
+    for (const b of stats.backends) for (const sv of b.servers) {
+      const q = sv.quality;
+      const key = JSON.stringify([stats.haproxy_pid, b.name, sv.name, sv.addr, sv.srv_port]);
+      let samples = history.get(key) || [];
+      const last = samples.at(-1);
+      if (last && (now <= last.ts || now-last.ts > 60000 ||
+          ['econ','wretr'].some(k => (q[k] == null) !== (last[k] == null) || q[k] < last[k]))) {
+        samples = [];
+      }
+      while (samples.length && now-samples[0].ts > 300000) samples.shift();
+      const first = samples[0];
+      if (first) {
+        q.window_seconds = Math.round((now-first.ts)/1000);
+        q.recent_errors = q.econ == null ? null : q.econ-first.econ;
+        q.recent_retries = q.wretr == null ? null : q.wretr-first.wretr;
+      }
+      samples.push({ts:now, econ:q.econ, wretr:q.wretr});
+      next.set(key, samples);
+    }
+    history = next;
+  };
+}
+
 /** 提取后端的累计错误计数（仅提示用） */
 function serverErrorCounts(r) {
   return { econ: numOf(r.econ), eresp: numOf(r.eresp), errors: numOf(r.econ) + numOf(r.eresp) };
@@ -935,6 +985,7 @@ async function collectStats(source = {}, config) {
       // 实际回源地址（haproxy show stat 的 addr 列，形如 1.2.3.4:443）
       addr: String(r.addr || '').trim(),
       srv_port: String(r.srv_port || '').trim(),
+      quality: serverQuality(r),
       check_status: r.check_status || '', check_code: r.check_code || '',
       last_chk: r.last_chk || '', last_chg: r.last_chg || '',
       ereq: numOf(r.ereq), econ: numOf(r.econ), eresp: numOf(r.eresp),
@@ -1332,6 +1383,7 @@ async function selfUpdate() {
   }
 }
 
+const recordQuality = qualityWindow();
 let samples, sampleChain=Promise.resolve();
 function capture(reason) {
   sampleChain=sampleChain.then(async()=>{
@@ -1345,6 +1397,7 @@ function capture(reason) {
       catch { stats.destinations={status:'error'}; }
     }
     if(!samples) samples=trafficQueue(STATE_DIR,PANEL+'|'+(state.server_id||state.machine_id));
+    recordQuality(stats);
     samples.append(stats,reason);
     samples.drain(event=>request('POST','/api/probe/poll',{
       probe_key:probeKey, heartbeat:true, sample:event

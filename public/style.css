@@ -196,3 +196,46 @@ td.num .sub{display:block;font-size:11px;color:var(--muted)}
 .flow-scroll th,.flow-scroll td{white-space:nowrap;font-variant-numeric:tabular-nums}
 @media(max-width:970px){.cards.duplex{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:540px){.cards.duplex{gap:8px}.duplex .card{padding:10px}.duplex .card .num{font-size:19px}.duplex .flow-direction{gap:4px;flex-wrap:wrap}}
+
+/* 流量弹窗：页签和列名留在视野内，每个表单独滚动。 */
+.traffic-modal{max-width:1160px;min-width:0}
+.traffic-modal .modal-body{padding-top:0}
+.traffic-tabs{position:sticky;top:0;z-index:4;display:flex;gap:4px;background:var(--bg2);padding:12px 0;margin-bottom:4px;overflow:auto}
+.traffic-tabs .tab{white-space:nowrap}
+.traffic-modal .panel{margin:0;padding:0;border:0}
+.traffic-modal .flow-scroll{overflow:auto;max-height:56vh;border:1px solid var(--line);border-radius:var(--radius);scroll-padding-top:44px}
+.traffic-modal [data-pane=today] .flow-scroll{max-height:36vh}
+.traffic-modal table{overflow:visible;border-collapse:separate;border-spacing:0}
+.traffic-modal thead th{position:sticky;top:0;z-index:2;color:var(--fg);text-transform:none;letter-spacing:0;background:var(--bg3);box-shadow:0 1px var(--line)}
+.traffic-modal tbody tr:not(.q-group,.q-detail) td:first-child,
+.traffic-modal thead th:first-child{position:sticky;left:0;z-index:1;background:var(--bg2);box-shadow:1px 0 var(--line)}
+.traffic-modal thead th:first-child{z-index:3;background:var(--bg3)}
+.q-table th,.q-server td{padding:10px;text-align:right}
+.q-table th:nth-child(-n+2),.q-server td:nth-child(-n+2){text-align:left}
+.q-table .q-group td{background:var(--bg);padding:7px 10px;color:var(--fg2);font-size:12px}
+.q-group td>div,.q-detail td>div{position:sticky;left:10px;white-space:normal;overflow-wrap:anywhere}
+.q-group td>div{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;width:fit-content;max-width:min(74vw,960px)}
+.q-group strong{color:var(--fg)}
+.q-detail td>div{width:min(100%,72vw,1000px)}
+.q-toggle{cursor:pointer;text-align:left;display:block;position:relative;padding:1px 0 1px 16px;color:var(--fg);background:transparent;border:0;font:500 13px/1.55 monospace}
+.q-toggle::before{content:"▸";position:absolute;left:0;color:var(--acc)}
+.q-toggle[aria-expanded=true]::before{content:"▾"}
+.q-toggle:hover,.q-toggle[aria-expanded=true]{color:var(--acc)}
+.q-toggle span,.q-toggle small{display:block;max-width:min(310px,40vw);text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.q-toggle small{font-size:12px;color:var(--fg2)}
+.q-warn{color:var(--warn)}
+.q-sample{font-size:13px;color:var(--fg)}
+.q-note,.q-help,.q-detail td{color:var(--fg2);font-size:12px}
+.q-note{margin:5px 0 12px}
+.q-help{margin-top:10px}
+.traffic-modal .q-detail td{white-space:normal;background:var(--bg);padding:14px 18px}
+.q-detail dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px 22px;margin:12px 0 2px}
+.q-detail dd{color:var(--fg);margin:2px 0 0;overflow-wrap:anywhere;font-size:13px}
+@media(max-width:700px){
+  .traffic-modal .modal-body{padding:0 10px 10px}
+  .traffic-tabs .tab{font-size:12px;padding:6px 8px}
+  .traffic-modal .flow-scroll{max-height:44vh}
+  .traffic-modal [data-pane=today] .flow-scroll{max-height:32vh}
+  .traffic-modal [data-pane=today] tbody td:first-child{max-width:27vw;overflow:hidden;text-overflow:ellipsis}
+  .q-detail dl{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
