@@ -6,7 +6,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node tests/test-smoke.js && node tests/test-e2e.js && node tests/test-features.js && node tests/test-autosync.js && node tests/test-haproxy-manage.js && node tests/test-reload-ip.js && node tests/test-probe-ip.js && node tests/test-maintenance.js && node tests/test-ip-traffic.js && node tests/test-sni.js && node tests/test-reliable-traffic.js && node tests/test-agent-stats-socket.js && node tests/test-review-fixes.js && node tests/test-review-seven.js && node tests/test-review-eight.js && node tests/test-rollback.js && node tests/test-backend-quality.js",
+    "test": "node tests/test-smoke.js && node tests/test-e2e.js && node tests/test-features.js && node tests/test-autosync.js && node tests/test-haproxy-manage.js && node tests/test-reload-ip.js && node tests/test-probe-ip.js && node tests/test-maintenance.js && node tests/test-ip-traffic.js && node tests/test-sni.js && node tests/test-reliable-traffic.js && node tests/test-agent-stats-socket.js && node tests/test-review-fixes.js && node tests/test-review-seven.js && node tests/test-review-eight.js && node tests/test-rollback.js && node tests/test-backend-quality.js && node tests/test-start-haproxy.js",
     "test:fast": "node tests/test-smoke.js && node tests/test-e2e.js"
   },
   "engines": {

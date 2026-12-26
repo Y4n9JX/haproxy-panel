@@ -91,7 +91,12 @@ async function waitReady() {
     const bad = await api('POST', '/api/servers/' + s1.id + '/haproxy', { action: 'rm -rf /' }, auth);
     ok(bad.status === 400, '非法 action 被拒绝（400）', bad.status);
 
-    /* ---------- 3. 探针离线时返回失败 ---------- */
+    /* ---------- 3. 离线探针拒绝启动服务 ---------- */
+    const offStart = await api('POST', '/api/servers/' + s2.id + '/haproxy', { action: 'start' }, auth);
+    ok(offStart.status === 200 && offStart.json.ok === false && /离线/.test(offStart.json.message || ''),
+      '离线探针启动返回明确错误', offStart.json);
+
+    /* ---------- 4. 探针离线时返回失败 ---------- */
     const off = await api('POST', '/api/servers/' + s2.id + '/haproxy', { action: 'install' }, auth);
     ok(off.status === 200 && off.json.ok === false && /离线/.test(off.json.message || ''),
       '探针离线时安装返回失败', off.json);

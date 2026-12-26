@@ -847,8 +847,8 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
   if (!s) return json(res, 404, { error: 'not found' });
   if (b.batch && (!s.enabled || !s.sync_enabled)) return json(res,200,{ok:true,skipped:true,message:'已停用或不参与同步'});
   const action = String(b.action || 'install');
-  if (action !== 'install' && action !== 'uninstall') {
-    return json(res, 400, { error: 'action 必须是 install 或 uninstall' });
+  if (!['install','uninstall','start'].includes(action)) {
+    return json(res, 400, { error: 'action 必须是 install、uninstall 或 start' });
   }
   const mode = sync.modeOf(s);
   try {
@@ -856,9 +856,8 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
       if (!probe.isProbeOnline(s)) {
         return json(res, 200, { ok: false, message: '探针离线，无法执行' });
       }
-      const task = probe.createTask(s.id, 'haproxy_manage', {
-        action,
-        service_name: s.service_name || '',
+      const task = probe.createTask(s.id, action === 'start' ? 'start_haproxy' : 'haproxy_manage', {
+        action, service_name: s.service_name || '', config_path: s.config_path || '',
       });
       const done = await probe.waitTask(task.id, Number(process.env.PROBE_HA_TIMEOUT_MS || 600000));
       if (!done) return json(res, 200, { ok: false, message: '探针未响应（可能离线）' });
@@ -881,7 +880,7 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
       sync.logSync({
         serverId: s.id, serverName: s.name, groupId: s.group_id,
         action: 'haproxy-' + action, status: agentFailed ? 'error' : 'ok',
-        message: (action === 'install' ? '安装 haproxy: ' : '卸载 haproxy: ') + (r.message || '完成'), changes: {},
+        message: (action === 'install' ? '安装 HAProxy: ' : action === 'start' ? '启动 HAProxy: ' : '卸载 HAProxy: ') + (r.message || '完成'), changes: {},
       });
       if (!agentFailed) {
         audit(req, 'server_haproxy_' + action, {
@@ -901,7 +900,9 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
     // SSH 模式：直接远程执行
     if (sync.publishing(s.id)) return json(res,409,{error:'正在写入配置，请稍后再试'});
     const svc = s.service_name || 'haproxy';
-    const cmd = action === 'install'
+    const cmd = action === 'start'
+      ? ('haproxy -c -f ' + ssh.shellQuote(s.config_path || '/etc/haproxy/haproxy.cfg') + ' && systemctl enable --now ' + ssh.shellQuote(svc))
+      : action === 'install'
       ? ('command -v haproxy >/dev/null 2>&1 || (apt-get update -y >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy) || yum install -y haproxy || dnf install -y haproxy || apk add --no-cache haproxy')
       : ('systemctl stop ' + svc + ' 2>&1; systemctl disable ' + svc + ' 2>&1; DEBIAN_FRONTEND=noninteractive apt-get remove -y haproxy 2>&1 || yum remove -y haproxy || dnf remove -y haproxy || apk del haproxy');
     const out = await sync.withSshWrite(s,()=>ssh.sshExec(s, cmd + ' 2>&1', { timeout: 600000 }));
@@ -909,7 +910,7 @@ route('POST', '/api/servers/:id/haproxy', async (req, res, p) => {
     sync.logSync({
       serverId: s.id, serverName: s.name, groupId: s.group_id,
       action: 'haproxy-' + action, status: okFlag ? 'ok' : 'error',
-      message: (okFlag ? '完成: ' : '失败: ') + String(out.stdout || out.stderr || '').slice(0, 300), changes: {},
+      message: (okFlag ? (action === 'start' ? '启动 HAProxy: ' : '完成: ') : '失败: ') + String(out.stdout || out.stderr || '').slice(0, 300), changes: {},
     });
     audit(req, 'server_haproxy_' + action, { targetType: 'server', targetName: s.name, detail: action + ' haproxy ' + s.name });
     json(res, 200, { ok: okFlag, action, message: String(out.stdout || out.stderr || (okFlag ? '完成' : '失败')).slice(0, 500) });

@@ -490,6 +490,7 @@ function serverRowHtml(s) {
         <button class="btn sm" onclick="previewServer('${s.id}')">预览</button>
         <button class="btn sm" onclick="diffServer('${s.id}')">差异</button>
         <button class="btn sm" onclick="showVersions('${s.id}')" title="查看/回滚历史配置版本">版本</button>
+        <button class="btn sm" onclick="startHaproxy('${s.id}')" title="校验配置后启动 HAProxy，并设为开机自启">启动</button>
         <button class="btn sm" onclick="reloadServer('${s.id}')" title="平滑重载 haproxy，不断开现有连接">重载</button>
         <button class="btn sm" onclick="haproxyMenu('${s.id}')" title="安装或卸载本机的 haproxy">HAProxy</button>
         <button class="btn sm primary" ${s.sync_enabled===false?'disabled':''} onclick="syncServer('${s.id}')">同步</button>
@@ -1498,6 +1499,19 @@ window.haproxyAction = async function (id, action) {
   } catch (e) {
     toast('操作失败：' + e.message, 'err');
   }
+  await loadAll(); render();
+};
+
+window.startHaproxy = async function (id) {
+  const s = state.servers.find(x => x.id === id);
+  if (!s) return;
+  if (!confirm('确认在 ' + s.name + ' 上启动 HAProxy？会先校验配置，然后启动服务并设为开机自启。')) return;
+  toast('正在校验并启动 ' + s.name + ' …');
+  try {
+    const r = await apiPost('/api/servers/' + id + '/haproxy', {action:'start'});
+    if (r?.ok) toast(r.message || 'HAProxy 已启动', 'ok');
+    else toast('启动失败：' + (r?.message || '未知错误'), 'err');
+  } catch(e) { toast('启动失败：' + e.message, 'err'); }
   await loadAll(); render();
 };
 

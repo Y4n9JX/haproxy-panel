@@ -26,7 +26,7 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.20.0';
+const AGENT_VERSION = '1.22.0';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -245,7 +245,7 @@ function trafficQueue(root, owner) {
 }
 
 if (require.main !== module) {
-  module.exports = { parseStatCsv, serverQuality, qualityWindow, workerPid, parseDestinationStats, readDestinationStats, readStatUnix, readStatTcp, detectHostIPv6, traffic443, trafficQueue, handleTask };
+  module.exports = { parseStatCsv, serverQuality, qualityWindow, startHaproxy, workerPid, parseDestinationStats, readDestinationStats, readStatUnix, readStatTcp, detectHostIPv6, traffic443, trafficQueue, handleTask };
   return;
 }
 
@@ -431,6 +431,18 @@ function detectServiceName() {
   return 'haproxy';
 }
 
+
+async function startHaproxy(payload={}, ops={}) {
+  const check=ops.check || checkSyntax, run=ops.run || runCmd, state=ops.state || haproxyServiceActive;
+  const svc = payload.service_name || 'haproxy';
+  const cfgPath = payload.config_path || '/etc/haproxy/haproxy.cfg';
+  const syntax = check(cfgPath);
+  if (!syntax.ok) throw Error('HAProxy 配置校验失败，未启动服务：' + syntax.output);
+  const start = await run('systemctl enable --now ' + svc + ' 2>&1', 30000);
+  const serviceState = state(svc);
+  if (!start.ok || serviceState !== 'active') throw Error('HAProxy 启动失败：' + String(start.output || serviceState || '服务未进入 active').slice(0, 800));
+  return { started:true, service_name:svc, service_state:serviceState, message:'配置校验通过，HAProxy 已启动并设为开机自启' };
+}
 function haproxyVersion() {
   try { return execFileSync('haproxy', ['-v'], { encoding: 'utf8', timeout: 8000 }).split('\n')[0].trim(); }
   catch { return ''; }
@@ -1046,7 +1058,7 @@ async function handleTask(task) {
   const kind = task.kind;
   const payload = task.payload || {};
   if (kind === 'read_config') {
-    const cfgPath = payload.config_path || detectConfigPath();
+  const cfgPath = payload.config_path || detectConfigPath();
     const r = readConfig(cfgPath);
     const chk = checkSyntax(cfgPath);
     return {
@@ -1063,7 +1075,7 @@ async function handleTask(task) {
     const content = typeof payload.content === 'string' ? payload.content : null;
     if (content === null) throw new Error('apply_config 缺少 content');
     const target = payload.config_path || detectConfigPath();
-    const cfgPath = fs.existsSync(target) ? fs.realpathSync(target) : target;
+  const cfgPath = fs.existsSync(target) ? fs.realpathSync(target) : target;
     const svc = payload.service_name || detectServiceName();
     const suffix = crypto.randomUUID();
     const backupPath = cfgPath + '.bak.' + suffix;
@@ -1140,6 +1152,9 @@ async function handleTask(task) {
     }
     return { upgraded: false, message: '已是最新版本 (' + AGENT_VERSION + ')', from: AGENT_VERSION };
   }
+
+  if (kind === 'start_haproxy') return startHaproxy(payload);
+
 
   if (kind === 'ensure_haproxy' || kind === 'haproxy_manage') {
     // ensure_haproxy : 同步前的环境准备（没装就装）
@@ -1219,7 +1234,7 @@ async function handleTask(task) {
 
   if (kind === 'probe_status') {
     // Read-only health probe: hostname / haproxy version / config path / syntax check / traffic stats.
-    const cfgPath = payload.config_path || detectConfigPath();
+  const cfgPath = payload.config_path || detectConfigPath();
     const chk = checkSyntax(cfgPath);
     const stats = await collectStats();
     return {
@@ -1514,7 +1529,7 @@ async function main() {
       }
       // 每 60 秒做一次轻量心跳（带当前配置指纹，便于面板判断新鲜度）
       if (tick % 12 === 0) {
-        const cfgPath = detectConfigPath();
+      const cfgPath = detectConfigPath();
         const r = readConfig(cfgPath);
         const hash = r.ok ? crypto.createHash('sha256').update(r.content).digest('hex').slice(0, 16) : '';
         // 心跳带上本机 IP：IP 变化（换 IP / 重装 / 云厂商漂移）时面板能自动纠正
