@@ -250,7 +250,8 @@ function ensureColumn(table, col, decl) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`);
   }
 }
-ensureColumn('groups','ip_traffic','INTEGER NOT NULL DEFAULT 0');
+// Retain the legacy column for older clients and rollback. Rendering is automatic.
+ensureColumn('groups','ip_traffic','INTEGER NOT NULL DEFAULT 1');
 db.exec(`CREATE TABLE IF NOT EXISTS ip_traffic_daily (
   server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
   day TEXT NOT NULL, ip TEXT NOT NULL, family INTEGER NOT NULL,
@@ -523,7 +524,7 @@ const now = () => new Date().toISOString();
 const parseJson = (s, fb) => { try { return JSON.parse(s || ''); } catch { return fb; } };
 
 function rowToGroup(r) {
-  return { ...r, ip_traffic: !!r.ip_traffic, vars: parseJson(r.vars, {}), sync_interval: r.sync_interval | 0, auto_sync: !!r.auto_sync };
+  return { ...r, ip_traffic: true, vars: parseJson(r.vars, {}), sync_interval: r.sync_interval | 0, auto_sync: !!r.auto_sync };
 }
 /**
  * 探针在线判定（与 src/probe.js 保持一致的规则）。

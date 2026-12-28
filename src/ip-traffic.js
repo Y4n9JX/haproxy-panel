@@ -9,7 +9,7 @@ function continuous(content) {
   const insert=[];
   for(let i=0;i<=lines.length;i++) {
     const line=(lines[i]||'').split('#')[0].trim();
-    if(i===lines.length || /^(?:global|defaults|frontend|listen|backend|peers|resolvers|userlist|program|cache|ring|mailers|log-forward)\b/i.test(line)) {
+    if(i===lines.length || SECTION.test(line)) {
       if(start>=0 && tracked && !enabled) insert.push(start+1);
       start=/^(frontend|listen)\s/i.test(line)?i:-1;
       tracked=false; enabled=false;
@@ -21,34 +21,99 @@ function continuous(content) {
   return lines.join('\n');
 }
 
+const TABLE = 'hp_panel_dst443';
+const SECTION = /^(global|defaults|frontend|listen|backend|peers|resolvers|userlist|program|cache|ring|mailers|log-forward|http-errors|fcgi-app|traces|acme)(?:\s|$)/;
+const TRACK = /^tcp-request connection track-sc([012]) dst table hp_panel_dst443(?: if \{\s*dst_port 443\s*\})?$/;
+
+function ports(line) {
+  const bind = line.match(/^bind (\S+)/);
+  if (!bind) return [];
+  return bind[1].split(',').map(address => {
+    const m = address.match(/:(\d+)(?:-(\d+))?$/);
+    if (!m) return 'other';
+    const first = Number(m[1]), last = Number(m[2] || m[1]);
+    if (first === 443 && last === 443) return '443';
+    return first <= 443 && last >= 443 ? 'mixed' : 'other';
+  });
+}
+
+function conflict(n, reason) {
+  throw new Error('443 统计配置冲突（' + TABLE + '，第 ' + (n+1) + ' 行）：' + reason);
+}
+
+function checkTable(section) {
+  const tables = section.body.filter(e => e.code.startsWith('stick-table '));
+  if (tables.length !== 1) conflict(section.index, '统计 backend 必须有且仅有一条 stick-table');
+  const {code, index} = tables[0];
+  const stores = code.match(/\bstore (\S+)/)?.[1].split(',') || [];
+  const size = code.match(/\bsize (\d+)([kK]?)(?: |$)/);
+  const capacity = size && Number(size[1]) * (size[2] ? 1024 : 1);
+  if (!/\btype ipv6\b/.test(code) || !capacity || capacity > 4096 ||
+      !stores.includes('bytes_in_cnt') || !stores.includes('bytes_out_cnt')) {
+    conflict(index, '统计表需要 type ipv6、容量不超过 4096，并同时记录 bytes_in_cnt 和 bytes_out_cnt');
+  }
+  if (section.body.some(e => /^(?:server|server-template|mode (?!tcp$))/.test(e.code))) {
+    conflict(section.index, '统计表名称已用于其他后端，请为业务后端改名');
+  }
+}
+
+// Work on the rendered configuration, including server-specific additions.
+// Keep the original lines so a second render cannot create a spurious reload.
 function instrument(content) {
-  if (/\bhp_panel_dst443\b/.test(content.replace(/#.*$/gm, ''))) {
-    throw new Error('模板已使用 hp_panel_dst443，请先移除重复的统计配置');
-  }
-  const code = content.replace(/#.*$/gm, '');
-  const slot = [2,1,0].find(i => !new RegExp(`\\b(?:track-sc${i}|sc${i}_)`,'i').test(code));
-  if (slot === undefined) throw new Error('没有空闲的 HAProxy 连接跟踪槽位，无法按 IP 统计');
   const lines = content.split('\n');
-  let start = -1;
-  const inserts = new Set();
-  for (let n=0; n<lines.length; n++) {
-    const line = lines[n].split('#')[0].trim();
-    if (/^(?:global|defaults|frontend|listen|backend|peers|resolvers|userlist|program|cache|ring|mailers|log-forward)\b/i.test(line)) {
-      start = /^(frontend|listen)\s/i.test(line) ? n : -1;
+  const sections = [];
+  let section = {body: []};
+  const refs = [];
+  const used = new Set();
+  lines.forEach((raw,index) => {
+    const code = raw.split('#',1)[0].trim().replace(/\s+/g,' ');
+    if (!code) return;
+    const header = code.match(SECTION);
+    if (header) {
+      section = {kind:header[1], name:code.split(' ')[1], index, body:[]};
+      sections.push(section);
+    } else {
+      section.body.push({code,index});
     }
-    if (start < 0) continue;
-    const bind = line.match(/^bind\s+(\S+)/i);
-    if (!bind) continue;
-    for (const address of bind[1].split(',')) {
-      const m = address.match(/:(\d+)(?:-(\d+))?$/);
-      if (m && +m[1] <= 443 && +(m[2] || m[1]) >= 443) inserts.add(start);
+    if (/\bhp_panel_dst443\b/.test(code)) refs.push({section,code,index});
+    if (!TRACK.test(code)) {
+      for (const m of code.matchAll(/\b(?:track-sc([012])\b|sc([012])_)/g)) used.add(m[1] || m[2]);
     }
+  });
+  const inputs = sections.filter(s => s.kind === 'frontend' || s.kind === 'listen');
+  for (const input of inputs) input.ports = input.body.flatMap(e => ports(e.code));
+  const targets = inputs.filter(s => s.ports.some(p => p !== 'other'));
+  if (!targets.length) return content;
+
+  let table;
+  for (const {section:s,code,index} of refs) {
+    if (s.index === index && s.kind === 'backend' && s.name === TABLE) {
+      if (table) conflict(index, '重复定义统计 backend');
+      table = s;
+      continue;
+    }
+    const match = code.match(TRACK);
+    if (!match || !targets.includes(s)) conflict(index, '表名被占用或跟踪规则不兼容，需要按入口目标地址 dst 统计 443');
+    if (s.track) conflict(index, '入口 ' + s.name + ' 重复跟踪同一张统计表');
+    if (!code.includes(' if ') && s.ports.some(p => p !== '443')) {
+      conflict(index, '混合端口入口必须限制为 if { dst_port 443 }');
+    }
+    if (s.body.some(e => !TRACK.test(e.code) && e.code.includes('track-sc' + match[1] + ' '))) {
+      conflict(index, '入口 ' + s.name + ' 的 track-sc' + match[1] + ' 已被其他规则使用');
+    }
+    s.track = match[1];
+    // The existing agent detects the literal string "table hp_panel_dst443".
+    lines[index] = lines[index].replace(/\btable[ \t]+hp_panel_dst443\b/, 'table ' + TABLE);
   }
-  if (!inserts.size) throw new Error('按 IP 统计需要 frontend 或 listen 中的 443 监听地址');
-  for (const index of [...inserts].reverse()) {
-    lines.splice(index+1,0,`    tcp-request connection track-sc${slot} dst table hp_panel_dst443 if { dst_port 443 }`);
+  if (table) checkTable(table);
+  const slot = ['2','1','0'].find(i => !used.has(i));
+  for (const s of targets.reverse()) {
+    if (s.track !== undefined) continue;
+    if (slot === undefined) conflict(s.index, '没有空闲的 HAProxy 连接跟踪槽位');
+    lines.splice(s.index+1, 0, '    tcp-request connection track-sc' + slot + ' dst table ' + TABLE + ' if { dst_port 443 }');
   }
-  return continuous(lines.join('\n')) + '\nbackend hp_panel_dst443\n    mode tcp\n    stick-table type ipv6 size 4k store bytes_in_cnt,bytes_out_cnt\n';
+  const result = continuous(lines.join('\n'));
+  return table ? result : result + '\nbackend hp_panel_dst443\n    mode tcp\n    stick-table type ipv6 size 4k store bytes_in_cnt,bytes_out_cnt\n';
 }
 
 function valid(d) {

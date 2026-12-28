@@ -395,7 +395,7 @@ route('POST', '/api/groups', async (req, res) => {
   const id = uid();
   db.prepare(`INSERT INTO groups (id,name,description,template,template_id,vars,sync_interval,auto_sync,ip_traffic,created_at,updated_at)
               VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, b.name, b.description || '', b.template || '', b.template_id || null, JSON.stringify(b.vars || {}), b.sync_interval | 0, b.auto_sync ? 1 : 0, b.ip_traffic ? 1 : 0, now(), now());
+    .run(id, b.name, b.description || '', b.template || '', b.template_id || null, JSON.stringify(b.vars || {}), b.sync_interval | 0, b.auto_sync ? 1 : 0, 1, now(), now());
   audit(req, 'group_create', { targetType: 'group', targetId: id, targetName: b.name, detail: '新建分组' });
   json(res, 201, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(id)));
 });
@@ -415,7 +415,7 @@ route('PUT', '/api/groups/:id', async (req, res, p) => {
     .run(b.name ?? g.name, b.description ?? g.description, b.template ?? g.template,
       (b.template_id !== undefined ? (b.template_id || null) : g.template_id),
       b.vars !== undefined ? JSON.stringify(b.vars) : g.vars,
-      b.sync_interval ?? g.sync_interval, (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : g.auto_sync), b.ip_traffic === undefined ? g.ip_traffic : Number(!!b.ip_traffic), now(), p.id);
+      b.sync_interval ?? g.sync_interval, (b.auto_sync !== undefined ? (b.auto_sync ? 1 : 0) : g.auto_sync), 1, now(), p.id);
   audit(req, 'group_update', { targetType: 'group', targetId: p.id, targetName: b.name ?? g.name, detail: '修改分组/模板/自动同步设置' });
   json(res, 200, rowToGroup(db.prepare('SELECT * FROM groups WHERE id = ?').get(p.id)));
 });

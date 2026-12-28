@@ -28,33 +28,62 @@ function viewTemplates() {
     }).join('')}</tbody></table>` : '<div class="empty">还没有独立模板</div>'}`;
 }
 
-window.viewTemplate = function (id) {
-  const t = (state.templates || []).find(x => x.id === id);
+async function loadTemplateDetail(id) {
+  const loading = openModal('读取模板', '<div class="loading">正在读取模板内容…</div>');
+  try {
+    const t = await apiGet('/api/templates/' + encodeURIComponent(id));
+    if (!loading.isConnected) return null;
+    if (t?.id !== id || typeof t.content !== 'string') throw new Error('模板详情不完整');
+    return t;
+  } catch (e) {
+    if (loading.isConnected) {
+      closeModal();
+      toast('读取模板失败，未打开编辑器。' + e.message, 'err');
+    }
+    return null;
+  }
+}
+
+window.viewTemplate = async function (id) {
+  const t = await loadTemplateDetail(id);
   if (!t) return;
   openModal('模板：' + t.name, `
     <div class="field"><label>描述</label><div>${esc(t.description || '—')}</div></div>
-    <div class="field"><label>模板内容</label><pre class="config">${esc(t.content || '')}</pre></div>
+    <div class="field"><label>模板内容</label><pre class="config">${esc(t.content || '模板内容为空')}</pre></div>
   `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="editTemplate('${t.id}')">编辑</button>`);
 };
 
-window.editTemplate = function (id) {
-  const t = id ? (state.templates || []).find(x => x.id === id) : null;
+window.editTemplate = async function (id) {
+  const t = id ? await loadTemplateDetail(id) : null;
+  if (id && !t) return;
+  const refs = id ? state.groups.filter(g => g.template_id === id).map(g => g.name) : [];
   const m = openModal(t ? '编辑模板' : '新建模板', `
-    <div class="field"><label>名称 *</label><input id="t-name" value="${esc(t?.name || '')}" placeholder="例如：TLS 443 标准模板"></div>
-    <div class="field"><label>描述</label><input id="t-desc" value="${esc(t?.description || '')}"></div>
-    <div class="field"><label>模板内容 (HAProxy 配置)</label>
-      <textarea id="t-content" rows="18" class="mono" placeholder="global&#10;    daemon&#10;&#10;defaults&#10;    mode http">${esc(t?.content || '')}</textarea>
+    <div class="grid2">
+      <div class="field"><label>名称 *</label><input id="t-name" value="${esc(t?.name || '')}" placeholder="例如：TLS 443 标准模板"></div>
+      <div class="field"><label>描述</label><input id="t-desc" value="${esc(t?.description || '')}"></div>
     </div>
+    <p class="hint">${refs.length ? '下次同步时使用此模板的分组有 ' + esc(refs.join('、')) : '尚无分组引用。保存后可在「分组 → 编辑 → 引用独立模板」中选择。'}</p>
+    ${configEditorHtml('t-content')}
   `, `<button class="btn" data-close>取消</button><button class="btn primary" id="t-save">保存</button>`);
-  m.querySelector('#t-save').onclick = async () => {
+  const editor = mountConfigEditor(m, t?.content);
+  const save = m.querySelector('#t-save');
+  save.onclick = async () => {
     const name = m.querySelector('#t-name').value.trim();
     if (!name) return toast('名称不能为空', 'err');
-    const body = { name, description: m.querySelector('#t-desc').value, content: m.querySelector('#t-content').value };
+    const content = await editor.read();
+    if (content === null) return;
+    if (!content.trim()) return toast('模板内容不能为空', 'err');
+    const body = { name, description: m.querySelector('#t-desc').value, content };
+    // Keep original line endings on name-only or description-only edits.
+    if (t && content === t.content.replace(/\r\n?/g,'\n')) delete body.content;
+    save.disabled = true;
     try {
       if (t) await apiPut('/api/templates/' + t.id, body); else await apiPost('/api/templates', body);
-      closeModal(); toast(t ? '模板已更新' : '模板已创建', 'ok');
+      if (m.isConnected) closeModal();
+      toast(t ? '模板已更新' : '模板已创建', 'ok');
       await refreshTemplates(); render();
     } catch (e) { toast(e.message, 'err'); }
+    finally { save.disabled = false; }
   };
 };
 

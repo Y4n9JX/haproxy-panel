@@ -58,7 +58,7 @@ function renderConfig(group, server) {
   const body = render(template, ctx);
   const extra = server.extra_config || '';
   const content = extra ? `${body}\n${extra}\n` : (body.endsWith('\n') ? body : body+'\n');
-  return { content: group?.ip_traffic ? require('./ip-traffic').instrument(content) : content, vars };
+  return { content: require('./ip-traffic').instrument(content), vars };
 }
 
 /** 规范化后比较两份配置 */

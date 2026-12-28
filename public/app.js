@@ -613,323 +613,32 @@ function bindView() {}
  * 表格中每一行对应一条转发规则：域名 -> 后端 IP/域名 : 端口
  * ========================================================================== */
 
-const VIZ = { rules: [], defaults: [], summary: null, mode: 'code', loaded: false };
+const EMPTY_TLS_TEMPLATE = `global
+    stats socket /run/haproxy/admin.sock mode 660 level admin
 
-function vizSlug(domain) {
-  return String(domain || '').replace(/^\*\./, '').replace(/[^A-Za-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '').toLowerCase() || 'rule';
-}
+defaults
+    mode tcp
+    timeout connect 5s
+    timeout client 1h
+    timeout server 1h
 
-function vizFeOptions(selected) {
-  const fes = (VIZ.summary && VIZ.summary.frontends) || [];
-  if (!fes.length) {
-    const v = selected || '';
-    return `<option value="${esc(v)}">${esc(v || '-')}</option>`;
-  }
-  const list = fes.map(f => ({ name: f.name, mode: f.mode }));
-  if (selected && !list.some(f => f.name === selected)) list.unshift({ name: selected, mode: '' });
-  return list.map(f =>
-    `<option value="${esc(f.name)}" ${f.name === selected ? 'selected' : ''}>${esc(f.name)}${f.mode ? ' (' + esc(f.mode) + ')' : ''}</option>`
-  ).join('');
-}
+frontend fe_tls_443
+    bind *:443
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.ssl_hello_type 1 }
+`;
 
-/** 一行规则的 HTML */
-function vizRowHtml(r, idx) {
-  const domains = String(r.domain || '').split(/\s+/).filter(Boolean);
-  const dmain = domains[0] || '';
-  const dextra = domains.slice(1).join(' ');
-  return `<tr data-idx="${idx}" class="${r.enabled === false ? 'viz-off' : ''}">
-    <td class="vc"><input type="checkbox" data-k="enabled" ${r.enabled === false ? '' : 'checked'}></td>
-    <td class="vd"><input type="text" data-k="domain" value="${esc(dmain)}" placeholder="example.com">
-      ${dextra ? `<div class="hint">另外匹配：${esc(dextra)}</div>` : ''}</td>
-    <td class="vc"><select data-k="mode">
-        <option value="tcp" ${r.mode === 'http' ? '' : 'selected'}>TCP/SNI</option>
-        <option value="http" ${r.mode === 'http' ? 'selected' : ''}>HTTP/Host</option>
-      </select></td>
-    <td class="vc"><select data-k="frontend">${vizFeOptions(r.frontend)}</select></td>
-    <td class="vd"><input type="text" data-k="host" value="${esc(r.host || '')}" placeholder="1.2.3.4 或 后端域名"></td>
-    <td class="vc vp"><input type="text" data-k="port" value="${esc(r.port || '')}" placeholder="443"></td>
-    <td class="vc">
-      <button type="button" class="icon" data-act="up" title="上移">&uarr;</button>
-      <button type="button" class="icon" data-act="down" title="下移">&darr;</button>
-      <button type="button" class="icon danger" data-act="del" title="删除">&times;</button>
-    </td>
-  </tr>`;
-}
-
-/** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
-function vizDefaultHtml(d, idx) {
-  const servers = Array.isArray(d.servers) ? d.servers : [];
-  const rows = servers.map((sv, i) => `
-    <tr data-didx="${idx}" data-sidx="${i}" class="${d.enabled === false ? 'viz-off' : ''}">
-      <td class="vd"><input type="text" data-k="sname" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.name || '')}" placeholder="real_tencent"></td>
-      <td class="vd"><input type="text" data-k="shost" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.host || '')}" placeholder="qq.com 或 1.2.3.4"></td>
-      <td class="vc vp"><input type="text" data-k="sport" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.port || '')}" placeholder="443"></td>
-      <td class="vd"><input type="text" data-k="sopts" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.options || '')}" placeholder="check inter 5s fall 3 rise 2"></td>
-      <td class="vc">
-        <button type="button" class="icon danger" data-dact="del-server" title="删除该回源">&times;</button>
-      </td>
-    </tr>`).join('');
-  const head = '<thead><tr><th class="c-host">server 名</th><th class="c-host">回源地址</th><th class="c-port">端口</th><th class="c-dom">server 参数</th><th class="c-act"></th></tr></thead>';
+function configEditorHtml(id = 'g-template') {
   return `
-    <div class="viz-default" data-did="${esc(d.id || '')}" data-didx="${idx}">
-      <div class="viz-default-head">
-        <label class="vz-chk"><input type="checkbox" data-k="denabled" data-didx="${idx}" ${d.enabled === false ? '' : 'checked'}> 启用默认回源</label>
-        <span class="hint">未匹配到域名时的兜底目标</span>
-        <span class="hint">backend</span>
-        <input type="text" class="vz-be" data-k="dbackend" data-didx="${idx}" value="${esc(d.backend || '')}" placeholder="be_tls_443_fallback">
-        <button type="button" class="btn sm" data-dact="add-server">＋ 加回源</button>
-        <button type="button" class="icon danger" data-dact="del-default" title="删除默认回源">&times;</button>
-      </div>
-      <table class="viz-table viz-def-table">${head}<tbody>${rows || '<tr><td colspan="5" class="empty">没有回源，点「＋ 加回源」添加</td></tr>'}</tbody></table>
-    </div>`;
-}
-
-function vizRenderDefaults(m) {
-  const box = m.querySelector('#g-viz-def');
-  if (!box) return;
-  if (!VIZ.defaults || !VIZ.defaults.length) {
-    box.innerHTML = '<div class="empty">当前配置里没有 default_backend 兜底回源。<br>可在代码模式里加一行 <code>default_backend be_xxx</code>，或点上面的「＋ 新增默认回源」。</div>';
-    return;
-  }
-  box.innerHTML = VIZ.defaults.map((d, i) => vizDefaultHtml(d, i)).join('');
-}
-
-function vizRenderTable(m) {
-  const box = m.querySelector('#g-viz-body');
-  if (!box) return;
-  if (!VIZ.rules.length) {
-    box.innerHTML = '<div class="empty">当前配置里没有识别到转发规则。<br>点「新增规则」手动添加；或在代码模式里写好 acl / use_backend 后切回来。</div>';
-  } else {
-    const head = '<thead><tr><th class="c-en">启用</th><th class="c-dom">域名</th><th class="c-mode">匹配</th><th class="c-fe">前端</th><th class="c-host">后端地址</th><th class="c-port">端口</th><th class="c-act"></th></tr></thead>';
-    box.innerHTML = '<table class="viz-table">' + head + '<tbody>' + VIZ.rules.map(vizRowHtml).join('') + '</tbody></table>';
-  }
-  vizRenderDefaults(m);
-  const w = m.querySelector('#g-viz-warn');
-  if (w) {
-    const warn = (VIZ.summary && VIZ.summary.warnings) || [];
-    w.innerHTML = warn.length
-      ? '<div class="warn-box">解析提示：<br>' + warn.map(x => '• ' + esc(x)).join('<br>') + '</div>'
-      : '';
-  }
-}
-
-/** 新增一个默认回源 */
-function vizAddDefault(m) {
-  const fe = (VIZ.summary && VIZ.summary.frontends && VIZ.summary.frontends[0]) || {};
-  VIZ.defaults.push({
-    id: 'newdef-' + Date.now(),
-    frontend: fe.name || 'fe_tls_443',
-    backend: 'be_default',
-    mode: fe.mode === 'http' ? 'http' : 'tcp',
-    enabled: true,
-    servers: [{ name: 'srv_default', host: '', port: '', options: '' }],
-  });
-  vizRenderDefaults(m);
-}
-
-/** 默认回源单元格改动 -> 写回 */
-function vizSyncDefault(tr) {
-  const d = VIZ.defaults[+tr.dataset.didx];
-  if (!d) return;
-  const sv = (d.servers || [])[+tr.dataset.sidx];
-  tr.querySelectorAll('[data-k]').forEach(el => {
-    const k = el.dataset.k;
-    if (k === 'denabled') { d.enabled = el.checked; tr.classList.toggle('viz-off', !el.checked); return; }
-    if (k === 'dbackend') { d.backend = el.value.trim(); return; }
-    if (!sv) return;
-    if (k === 'sname') { sv.name = el.value.trim(); return; }
-    if (k === 'sport') { sv.port = el.value.trim(); return; }
-    if (k === 'sopts') { sv.options = el.value.trim(); return; }
-    if (k === 'shost') {
-      let v = el.value.trim();
-      const i = v.lastIndexOf(':');
-      if (v && i > 0 && /^\d+$/.test(v.slice(i + 1))) {
-        if (!sv.port) sv.port = v.slice(i + 1);
-        v = v.slice(0, i);
-      }
-      sv.host = v;
-      return;
-    }
-  });
-}
-
-/** 单元格改动 -> 写回规则对象 */
-function vizSyncRow(tr) {
-  const r = VIZ.rules[+tr.dataset.idx];
-  if (!r) return;
-  tr.querySelectorAll('[data-k]').forEach(el => {
-    const k = el.dataset.k;
-    if (k === 'enabled') { r.enabled = el.checked; tr.classList.toggle('viz-off', !el.checked); return; }
-    if (k === 'domain') { r.domain = el.value.trim(); return; }
-    if (k === 'mode') { r.mode = el.value; return; }
-    if (k === 'frontend') { r.frontend = el.value; return; }
-    if (k === 'host') {
-      let v = el.value.trim();
-      const i = v.lastIndexOf(':');
-      if (v && i > 0 && /^\d+$/.test(v.slice(i + 1))) {
-        if (!r.port) r.port = v.slice(i + 1);
-        v = v.slice(0, i);
-      }
-      r.host = v;
-      return;
-    }
-    if (k === 'port') { r.port = el.value.trim(); return; }
-  });
-}
-
-/** 解析当前代码文本 -> 规则表 */
-async function vizParse(m) {
-  const content = m.querySelector('#g-template').value;
-  try {
-    const res = await apiPost('/api/rules/parse', { content });
-    VIZ.rules = res.rules || [];
-    VIZ.defaults = res.defaults || [];
-    VIZ.summary = res.summary || null;
-    VIZ.loaded = true;
-    vizRenderTable(m);
-    return true;
-  } catch (e) {
-    toast('解析失败：' + e.message, 'err');
-    return false;
-  }
-}
-
-/** 规则表 -> 配置文本 */
-async function vizRender(m) {
-  const content = m.querySelector('#g-template').value;
-  try {
-    const res = await apiPost('/api/rules/render', { content, rules: VIZ.rules, defaults: VIZ.defaults });
-    m.querySelector('#g-template').value = res.content;
-    const w = m.querySelector('#g-viz-warn');
-    if (w && res.warnings && res.warnings.length) {
-      w.innerHTML = '<div class="warn-box">生成后提示：<br>' + res.warnings.map(x => '• ' + esc(x)).join('<br>') + '</div>';
-    }
-    return true;
-  } catch (e) {
-    toast('生成失败：' + e.message, 'err');
-    return false;
-  }
-}
-
-/** 切换代码 / 可视化 视图 */
-async function vizSwitch(m, mode) {
-  const bc = m.querySelector('#g-code');
-  const bv = m.querySelector('#g-vizbtn');
-  const vz = m.querySelector('#g-viz');
-  if (mode === 'viz') {
-    const ok = await vizParse(m);
-    if (!ok) return;
-    bc.style.display = 'none'; vz.style.display = '';
-    bv.classList.add('active'); bc.classList.remove('active');
-    VIZ.mode = 'viz';
-  } else {
-    if (VIZ.mode === 'viz' && VIZ.loaded) {
-      const ok = await vizRender(m);
-      if (!ok) return;
-    }
-    vz.style.display = 'none'; bc.style.display = '';
-    bc.classList.add('active'); bv.classList.remove('active');
-    VIZ.mode = 'code';
-  }
-}
-
-/** 新增一条空规则 */
-function vizAddRule(m) {
-  const fe = (VIZ.summary && VIZ.summary.frontends && VIZ.summary.frontends[0]) || {};
-  VIZ.rules.push({
-    id: 'new-' + Date.now() + '-' + VIZ.rules.length,
-    frontend: fe.name || 'fe_tls_443',
-    mode: fe.mode === 'http' ? 'http' : 'tcp',
-    domain: '', host: '', port: '', backend: '', enabled: true,
-  });
-  vizRenderTable(m);
-  const rows = m.querySelectorAll('#g-viz-body tr');
-  const last = rows[rows.length - 1];
-  if (last) {
-    last.scrollIntoView({ block: 'nearest' });
-    const i = last.querySelector('[data-k="domain"]');
-    if (i) i.focus();
-  }
-}
-
-/* ============ actions ============ */
-/** 复制组探针安装命令到剪贴板 */
-window.copyGroupProbeCmd = async function (groupId) {
-  const g = state.groups.find(x => x.id === groupId);
-  if (!g) return;
-  try {
-    const r = await apiPost('/api/groups/' + groupId + '/install-token', {});
-    const panelUrl = r.panel_url || location.origin;
-    const cmd = `curl -fsSL ${AGENT_RAW_URL} | bash -s -- --panel ${panelUrl} --group-token ${r.token}`;
-    const ta = document.getElementById('g-probe-cmd');
-    if (ta) ta.value = cmd;
-    try { await navigator.clipboard.writeText(cmd); toast('已复制到剪贴板', 'ok'); }
-    catch (e) { toast('已生成命令，请手动复制', 'ok'); }
-  } catch (e) { toast(e.message || '生成失败', 'err'); }
-};
-
-window.openGroup = function (id) {
-  const g = state.groups.find(x => x.id === id);
-  if (!g) return;
-  const ss = state.servers.filter(s => s.group_id === id);
-  openModal('分组：' + g.name, `
-    <div class="grid2">
-      <div class="field"><label>描述</label><div>${esc(g.description || '—')}</div></div>
-      <div class="field"><label>服务器数</label><div>${ss.length}</div></div>
-    </div>
-    <div class="field"><label>组变量 (JSON)</label><pre class="config">${esc(JSON.stringify(g.vars, null, 2))}</pre></div>
-    <div class="field"><label>配置模板</label><pre class="config">${esc(g.template || '')}</pre></div>
     <div class="field">
-      <label>组探针安装命令（一条命令，组内多台服务器通用）</label>
-      <textarea class="mono" id="g-probe-cmd" rows="3" readonly>点击下方按钮生成…</textarea>
-      <div class="row" style="margin-top:8px">
-        <button class="btn sm" onclick="groupInstallCmd('${g.id}')">生成组探针装机命令</button>
-        <button class="btn sm" onclick="copyGroupProbeCmd('${g.id}')">复制</button>
-      </div>
-      <div class="hint">在组内<b>任意多台服务器</b>上执行同一条命令，Agent 会自动注册建档（以 hostname 命名），
-      并自动读取本机现有 haproxy.cfg 回传面板。无需再逐台「添加服务器」。</div>
-    </div>
-  `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="editGroup('${g.id}')">编辑配置模板</button>`);
-};
-
-window.editGroup = function (id) {
-  const g = id ? state.groups.find(x => x.id === id) : null;
-  // 重置可视化状态（每次打开重新解析）
-  VIZ.rules = []; VIZ.defaults = []; VIZ.summary = null; VIZ.loaded = false; VIZ.mode = 'code';
-  const m = openModal(g ? '编辑分组' : '新建分组', `
-    <div class="field"><label>名称 *</label><input id="g-name" value="${esc(g?.name || '')}" placeholder="例如：生产环境-华东"></div>
-    <div class="field"><label>描述</label><input id="g-desc" value="${esc(g?.description || '')}"></div>
-    <div class="field"><label>引用独立模板（可选）</label>
-      <select id="g-template-id">
-        <option value="">不使用（使用下方内嵌模板）</option>
-        ${(state.templates || []).map(t => `<option value="${t.id}" ${g?.template_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
-      </select>
-      <div class="hint">选中后本组使用独立模板内容；模板改动后本组自动跟随，无需复制粘贴。</div>
-    </div>
-    <div class="grid2">
-      <div class="field"><label>自动同步</label>
-        <select id="g-auto-sync"><option value="0" ${!g?.auto_sync ? 'selected' : ''}>关闭</option><option value="1" ${g?.auto_sync ? 'selected' : ''}>开启</option></select>
-      </div>
-      <div class="field"><label>自动同步间隔（分钟）</label>
-        <input id="g-sync-interval" type="number" min="1" value="${g?.sync_interval || 15}" ${g?.auto_sync ? '' : 'disabled'}>
-        <div class="hint">开启后由面板调度器按间隔自动同步本组（各组错峰执行）。</div>
-      </div>
-    </div>
-    <div class="field">
-      <label><input type="checkbox" style="width:auto" id="g-ip-traffic" ${g?.ip_traffic ? 'checked' : ''}> 按 IPv4 / IPv6 统计 443 上传和下载</label>
-      <div class="hint">需要 Agent 1.13.0 及以上。配置同步后生效，使用一个空闲连接跟踪槽位。建议先预览差异。</div>
-    </div>
-    <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
-    <div class="field">
-      <label>HAProxy 配置模板</label>
+      <label>${id === 'g-template' ? '分组内嵌模板' : 'HAProxy 配置模板'}</label>
       <div class="viz-tabs">
         <button type="button" class="vtab active" id="g-codebtn">代码编辑</button>
         <button type="button" class="vtab" id="g-vizbtn">可视化编辑</button>
       </div>
       <div id="g-code">
-        <textarea id="g-template" rows="16" placeholder="global&#10;    daemon&#10;    maxconn 20000&#10;&#10;defaults&#10;    mode http&#10;    timeout connect 5s">${esc(g?.template || DEFAULT_TEMPLATE)}</textarea>
-        <div class="hint">支持 {{ var }}、{{#if x}}…{{/if}}、{{#each list}}…{{/each}}。可用变量：server.name / server.host / group.name / 以及上面定义的组变量。</div>
+        <textarea id="${id}" class="mono" spellcheck="false" rows="16" placeholder="粘贴 HAProxy 配置，或切换到可视化编辑创建 443 入口"></textarea>
+        <div class="hint">支持 {{ var }}、{{#if x}}…{{/if}}、{{#each list}}…{{/each}}。可用变量：server.name / server.host / group.name / 分组变量。</div>
       </div>
       <div id="g-viz" style="display:none">
         <div class="viz-toolbar">
@@ -942,26 +651,246 @@ window.editGroup = function (id) {
         <div class="viz-section-title">转发规则（域名 → 回源）</div>
         <div id="g-viz-body"></div>
         <div id="g-viz-warn"></div>
-        <div class="hint">可视化模式下修改后保存，配置会以「外科手术式」方式改写：只重写 acl / use_backend / server 行，其余内容原样保留。</div>
+        <div class="hint">切回代码编辑可核对生成的规则。未修改规则时保留原文。</div>
       </div>
     </div>
-  `, `<button class="btn" data-close>取消</button><button class="btn primary" id="g-save">保存</button>`);
+  `;
+}
 
+function mountConfigEditor(m, initial) {
+  const textarea = m.querySelector('#g-code textarea');
+  textarea.value = initial || '';
+  const VIZ = { rules: [], defaults: [], summary: null, mode: 'code', snapshot: '' };
+
+  function vizFeOptions(selected) {
+    const fes = (VIZ.summary && VIZ.summary.frontends) || [];
+    if (!fes.length) {
+      const v = selected || '';
+      return `<option value="${esc(v)}">${esc(v || '-')}</option>`;
+    }
+    const list = fes.map(f => ({ name: f.name, mode: f.mode }));
+    if (selected && !list.some(f => f.name === selected)) list.unshift({ name: selected, mode: '' });
+    return list.map(f =>
+      `<option value="${esc(f.name)}" ${f.name === selected ? 'selected' : ''}>${esc(f.name)}${f.mode ? ' (' + esc(f.mode) + ')' : ''}</option>`
+    ).join('');
+  }
+
+  /** 一行规则的 HTML */
+  function vizRowHtml(r, idx) {
+    return `<tr data-idx="${idx}" class="${r.enabled === false ? 'viz-off' : ''}">
+      <td class="vc"><input type="checkbox" data-k="enabled" ${r.enabled === false ? '' : 'checked'}></td>
+      <td class="vd"><input type="text" data-k="domain" value="${esc(r.domain || '')}" placeholder="example.com"></td>
+      <td class="vc"><select data-k="mode">
+          <option value="tcp" ${r.mode === 'http' ? '' : 'selected'}>TCP/SNI</option>
+          <option value="http" ${r.mode === 'http' ? 'selected' : ''}>HTTP/Host</option>
+        </select></td>
+      <td class="vc"><select data-k="frontend">${vizFeOptions(r.frontend)}</select></td>
+      <td class="vd"><input type="text" data-k="host" value="${esc(r.host || '')}" placeholder="1.2.3.4 或 后端域名"></td>
+      <td class="vc vp"><input type="text" data-k="port" value="${esc(r.port || '')}" placeholder="443"></td>
+      <td class="vc">
+        <button type="button" class="icon" data-act="up" title="上移">&uarr;</button>
+        <button type="button" class="icon" data-act="down" title="下移">&darr;</button>
+        <button type="button" class="icon danger" data-act="del" title="删除">&times;</button>
+      </td>
+    </tr>`;
+  }
+
+  /** 默认回源区块（default_backend）—— 未匹配 SNI/Host 时的兜底回源 */
+  function vizDefaultHtml(d, idx) {
+    const servers = Array.isArray(d.servers) ? d.servers : [];
+    const rows = servers.map((sv, i) => `
+      <tr data-didx="${idx}" data-sidx="${i}" class="${d.enabled === false ? 'viz-off' : ''}">
+        <td class="vd"><input type="text" data-k="sname" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.name || '')}" placeholder="real_tencent"></td>
+        <td class="vd"><input type="text" data-k="shost" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.host || '')}" placeholder="qq.com 或 1.2.3.4"></td>
+        <td class="vc vp"><input type="text" data-k="sport" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.port || '')}" placeholder="443"></td>
+        <td class="vd"><input type="text" data-k="sopts" data-didx="${idx}" data-sidx="${i}" value="${esc(sv.options || '')}" placeholder="check inter 5s fall 3 rise 2"></td>
+        <td class="vc">
+          <button type="button" class="icon danger" data-dact="del-server" title="删除该回源">&times;</button>
+        </td>
+      </tr>`).join('');
+    const head = '<thead><tr><th class="c-host">server 名</th><th class="c-host">回源地址</th><th class="c-port">端口</th><th class="c-dom">server 参数</th><th class="c-act"></th></tr></thead>';
+    return `
+      <div class="viz-default" data-did="${esc(d.id || '')}" data-didx="${idx}">
+        <div class="viz-default-head">
+          <label class="vz-chk"><input type="checkbox" data-k="denabled" data-didx="${idx}" ${d.enabled === false ? '' : 'checked'}> 启用默认回源</label>
+          <span class="hint">未匹配到域名时的兜底目标</span>
+          <span class="hint">backend</span>
+          <input type="text" class="vz-be" data-k="dbackend" data-didx="${idx}" value="${esc(d.backend || '')}" placeholder="be_tls_443_fallback">
+          <button type="button" class="btn sm" data-dact="add-server">＋ 加回源</button>
+          <button type="button" class="icon danger" data-dact="del-default" title="删除默认回源">&times;</button>
+        </div>
+        <table class="viz-table viz-def-table">${head}<tbody>${rows || '<tr><td colspan="5" class="empty">没有回源，点「＋ 加回源」添加</td></tr>'}</tbody></table>
+      </div>`;
+  }
+
+  function vizRenderDefaults(m) {
+    const box = m.querySelector('#g-viz-def');
+    if (!box) return;
+    if (!VIZ.defaults || !VIZ.defaults.length) {
+      box.innerHTML = '<div class="empty">当前配置里没有 default_backend 兜底回源。<br>可在代码模式里加一行 <code>default_backend be_xxx</code>，或点上面的「＋ 新增默认回源」。</div>';
+      return;
+    }
+    box.innerHTML = VIZ.defaults.map((d, i) => vizDefaultHtml(d, i)).join('');
+  }
+
+  function vizRenderTable(m) {
+    const box = m.querySelector('#g-viz-body');
+    if (!box) return;
+    if (!VIZ.rules.length) {
+      box.innerHTML = '<div class="empty">当前配置里没有识别到转发规则。<br>点「新增规则」手动添加；或在代码模式里写好 acl / use_backend 后切回来。</div>';
+    } else {
+      const head = '<thead><tr><th class="c-en">启用</th><th class="c-dom">域名</th><th class="c-mode">匹配</th><th class="c-fe">前端</th><th class="c-host">后端地址</th><th class="c-port">端口</th><th class="c-act"></th></tr></thead>';
+      box.innerHTML = '<table class="viz-table">' + head + '<tbody>' + VIZ.rules.map(vizRowHtml).join('') + '</tbody></table>';
+    }
+    vizRenderDefaults(m);
+    const w = m.querySelector('#g-viz-warn');
+    if (w) {
+      const warn = (VIZ.summary && VIZ.summary.warnings) || [];
+      w.innerHTML = warn.length
+        ? '<div class="warn-box">解析提示：<br>' + warn.map(x => '• ' + esc(x)).join('<br>') + '</div>'
+        : '';
+    }
+  }
+
+  /** 新增一个默认回源 */
+  function vizAddDefault(m) {
+    const fe = (VIZ.summary && VIZ.summary.frontends && VIZ.summary.frontends[0]) || {};
+    VIZ.defaults.push({
+      id: 'newdef-' + Date.now(),
+      frontend: fe.name || 'fe_tls_443',
+      backend: 'be_default',
+      mode: fe.mode === 'http' ? 'http' : 'tcp',
+      enabled: true,
+      servers: [{ name: 'srv_default', host: '', port: '', options: '' }],
+    });
+    vizRenderDefaults(m);
+  }
+
+  /** 单元格改动 -> 写回规则对象 */
+  function vizSyncRow(tr) {
+    const r = VIZ.rules[+tr.dataset.idx];
+    if (!r) return;
+    tr.querySelectorAll('[data-k]').forEach(el => {
+      const k = el.dataset.k;
+      if (k === 'enabled') { r.enabled = el.checked; tr.classList.toggle('viz-off', !el.checked); return; }
+      if (k === 'domain') { r.domain = el.value.trim(); return; }
+      if (k === 'mode') { r.mode = el.value; return; }
+      if (k === 'frontend') { r.frontend = el.value; return; }
+      if (k === 'host') {
+        let v = el.value.trim();
+        const i = v.lastIndexOf(':');
+        if (i > 0 && (v.indexOf(':') === i || v[i-1] === ']') && /^\d+$/.test(v.slice(i + 1))) {
+          const port = tr.querySelector('[data-k="port"]');
+          if (!port.value) port.value = v.slice(i + 1);
+          v = v.slice(0, i);
+        }
+        r.host = v;
+        return;
+      }
+      if (k === 'port') { r.port = el.value.trim(); return; }
+    });
+  }
+
+  /** 解析当前代码文本 -> 规则表 */
+  async function vizParse(m) {
+    if (!textarea.value.trim()) {
+      if (!confirm('模板为空。要创建一个 TCP 443 入口用于编辑 SNI 转发规则吗？')) return false;
+      textarea.value = EMPTY_TLS_TEMPLATE;
+    }
+    const content = textarea.value;
+    try {
+      const res = await apiPost('/api/rules/parse', { content });
+      VIZ.rules = res.rules || [];
+      VIZ.defaults = res.defaults || [];
+      VIZ.summary = res.summary || null;
+      VIZ.snapshot = JSON.stringify([VIZ.rules, VIZ.defaults]);
+      vizRenderTable(m);
+      return true;
+    } catch (e) {
+      toast('解析失败：' + e.message, 'err');
+      return false;
+    }
+  }
+
+  /** 规则表 -> 配置文本 */
+  async function vizRender(m) {
+    if (VIZ.snapshot === JSON.stringify([VIZ.rules, VIZ.defaults])) return true;
+    if (VIZ.rules.some(r => !r.domain || !r.host)) {
+      toast('请填写转发规则的域名和后端地址', 'err');
+      return false;
+    }
+    if (VIZ.defaults.some(d => (d.servers || []).some(s => !s.name || !s.host))) {
+      toast('请填写默认回源的服务器名称和地址', 'err');
+      return false;
+    }
+    const content = textarea.value;
+    try {
+      const res = await apiPost('/api/rules/render', { content, rules: VIZ.rules, defaults: VIZ.defaults });
+      if (!m.isConnected || typeof res.content !== 'string' || !res.content.trim()) throw new Error('未生成有效配置');
+      textarea.value = res.content;
+      VIZ.snapshot = JSON.stringify([VIZ.rules, VIZ.defaults]);
+      const w = m.querySelector('#g-viz-warn');
+      if (w && res.warnings && res.warnings.length) {
+        w.innerHTML = '<div class="warn-box">生成后提示：<br>' + res.warnings.map(x => '• ' + esc(x)).join('<br>') + '</div>';
+      }
+      return true;
+    } catch (e) {
+      toast('生成失败：' + e.message, 'err');
+      return false;
+    }
+  }
+
+  /** 新增一条空规则 */
+  function vizAddRule(m) {
+    const fe = (VIZ.summary && VIZ.summary.frontends && VIZ.summary.frontends[0]) || {};
+    VIZ.rules.push({
+      id: 'new-' + Date.now() + '-' + VIZ.rules.length,
+      frontend: fe.name || 'fe_tls_443',
+      mode: fe.mode === 'http' ? 'http' : 'tcp',
+      domain: '', host: '', port: '', backend: '', enabled: true,
+    });
+    vizRenderTable(m);
+    const rows = m.querySelectorAll('#g-viz-body tr');
+    const last = rows[rows.length - 1];
+    if (last) {
+      last.scrollIntoView({ block: 'nearest' });
+      const i = last.querySelector('[data-k="domain"]');
+      if (i) i.focus();
+    }
+  }
   const codeBtn = m.querySelector('#g-codebtn');
   const vizBtn = m.querySelector('#g-vizbtn');
   const codeBox = m.querySelector('#g-code');
   const vizBox = m.querySelector('#g-viz');
 
-  const setMode = async (mode) => {
+  let busy = false;
+  async function runLocked(action) {
+    if (busy) return null;
+    busy = true;
+    const save = m.querySelector('#t-save, #g-save');
+    codeBtn.disabled = vizBtn.disabled = save.disabled = true;
+    codeBox.inert = vizBox.inert = true;
+    try { return await action(); }
+    finally {
+      busy = false;
+      codeBtn.disabled = vizBtn.disabled = save.disabled = false;
+      codeBox.inert = vizBox.inert = false;
+    }
+  }
+  const setMode = async (mode) => runLocked(async () => {
+    if (mode === VIZ.mode) return;
     if (mode === 'viz') {
       const ok = await vizParse(m);
       if (!ok) return;
+      const hasFrontend = !!VIZ.summary?.frontends?.length;
+      defAddBtn.disabled = m.querySelector('#g-viz-add').disabled = !hasFrontend;
+      if (!hasFrontend) m.querySelector('#g-viz-warn').textContent = '请先在代码编辑中添加 frontend 入口。';
       updateCount();
       codeBox.style.display = 'none'; vizBox.style.display = '';
       vizBtn.classList.add('active'); codeBtn.classList.remove('active');
       VIZ.mode = 'viz';
     } else {
-      if (VIZ.mode === 'viz' && VIZ.loaded) {
+      if (VIZ.mode === 'viz') {
         const ok = await vizRender(m);
         if (!ok) return;
       }
@@ -969,7 +898,8 @@ window.editGroup = function (id) {
       codeBtn.classList.add('active'); vizBtn.classList.remove('active');
       VIZ.mode = 'code';
     }
-  };
+    m.style.maxWidth = mode === 'viz' ? '1180px' : '';
+  });
   codeBtn.onclick = () => setMode('code');
   vizBtn.onclick = () => setMode('viz');
 
@@ -996,8 +926,11 @@ window.editGroup = function (id) {
         else if (k === 'shost') {
           let v = el.value.trim();
           const i = v.lastIndexOf(':');
-          if (v && i > 0 && /^\d+$/.test(v.slice(i + 1))) {
-            if (!sv.port) sv.port = v.slice(i + 1);
+          if (i > 0 && (v.indexOf(':') === i || v[i-1] === ']') && /^\d+$/.test(v.slice(i + 1))) {
+            if (!sv.port) {
+              sv.port = v.slice(i + 1);
+              el.closest('tr').querySelector('[data-k="sport"]').value = sv.port;
+            }
             v = v.slice(0, i);
           }
           sv.host = v;
@@ -1080,6 +1013,82 @@ window.editGroup = function (id) {
 
   m.querySelector('#g-viz-add').onclick = () => { vizAddRule(m); updateCount(); };
 
+  return {
+    read: () => runLocked(async () => {
+      if (VIZ.mode === 'viz' && !(await vizRender(m))) return null;
+      return m.isConnected ? textarea.value : null;
+    }),
+  };
+}
+
+/* ============ actions ============ */
+/** 复制组探针安装命令到剪贴板 */
+window.copyGroupProbeCmd = async function (groupId) {
+  const g = state.groups.find(x => x.id === groupId);
+  if (!g) return;
+  try {
+    const r = await apiPost('/api/groups/' + groupId + '/install-token', {});
+    const panelUrl = r.panel_url || location.origin;
+    const cmd = `curl -fsSL ${AGENT_RAW_URL} | bash -s -- --panel ${panelUrl} --group-token ${r.token}`;
+    const ta = document.getElementById('g-probe-cmd');
+    if (ta) ta.value = cmd;
+    try { await navigator.clipboard.writeText(cmd); toast('已复制到剪贴板', 'ok'); }
+    catch (e) { toast('已生成命令，请手动复制', 'ok'); }
+  } catch (e) { toast(e.message || '生成失败', 'err'); }
+};
+
+window.openGroup = function (id) {
+  const g = state.groups.find(x => x.id === id);
+  if (!g) return;
+  const ss = state.servers.filter(s => s.group_id === id);
+  openModal('分组：' + g.name, `
+    <div class="grid2">
+      <div class="field"><label>描述</label><div>${esc(g.description || '—')}</div></div>
+      <div class="field"><label>服务器数</label><div>${ss.length}</div></div>
+    </div>
+    <div class="field"><label>组变量 (JSON)</label><pre class="config">${esc(JSON.stringify(g.vars, null, 2))}</pre></div>
+    <div class="field"><label>配置模板</label><pre class="config">${esc(g.template || '')}</pre></div>
+    <div class="field">
+      <label>组探针安装命令（一条命令，组内多台服务器通用）</label>
+      <textarea class="mono" id="g-probe-cmd" rows="3" readonly>点击下方按钮生成…</textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="btn sm" onclick="groupInstallCmd('${g.id}')">生成组探针装机命令</button>
+        <button class="btn sm" onclick="copyGroupProbeCmd('${g.id}')">复制</button>
+      </div>
+      <div class="hint">在组内<b>任意多台服务器</b>上执行同一条命令，Agent 会自动注册建档（以 hostname 命名），
+      并自动读取本机现有 haproxy.cfg 回传面板。无需再逐台「添加服务器」。</div>
+    </div>
+  `, `<button class="btn" data-close>关闭</button><button class="btn primary" onclick="editGroup('${g.id}')">编辑配置模板</button>`);
+};
+
+window.editGroup = function (id) {
+  const g = id ? state.groups.find(x => x.id === id) : null;
+  const m = openModal(g ? '编辑分组' : '新建分组', `
+    <div class="field"><label>名称 *</label><input id="g-name" value="${esc(g?.name || '')}" placeholder="例如：生产环境-华东"></div>
+    <div class="field"><label>描述</label><input id="g-desc" value="${esc(g?.description || '')}"></div>
+    <div class="field"><label>引用独立模板（可选）</label>
+      <select id="g-template-id">
+        <option value="">不使用（使用下方内嵌模板）</option>
+        ${(state.templates || []).map(t => `<option value="${t.id}" ${g?.template_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+      </select>
+      <div class="hint">引用独立模板时，分组优先使用该模板。下方内嵌模板单独保存。</div>
+    </div>
+    <div class="grid2">
+      <div class="field"><label>自动同步</label>
+        <select id="g-auto-sync"><option value="0" ${!g?.auto_sync ? 'selected' : ''}>关闭</option><option value="1" ${g?.auto_sync ? 'selected' : ''}>开启</option></select>
+      </div>
+      <div class="field"><label>自动同步间隔（分钟）</label>
+        <input id="g-sync-interval" type="number" min="1" value="${g?.sync_interval || 15}" ${g?.auto_sync ? '' : 'disabled'}>
+        <div class="hint">开启后由面板调度器按间隔自动同步本组（各组错峰执行）。</div>
+      </div>
+    </div>
+    <div class="hint">面板自动为 443 入口配置 IPv4 / IPv6 上传和下载统计，已有规则会复用。同步前可预览差异。</div>
+    <div class="field"><label>组变量 (JSON)</label><textarea id="g-vars" rows="4" placeholder='{"env":"prod","domain":"example.com"}'>${esc(JSON.stringify(g?.vars || {}, null, 2))}</textarea></div>
+    ${configEditorHtml()}
+  `, `<button class="btn" data-close>取消</button><button class="btn primary" id="g-save">保存</button>`);
+
+  const editor = mountConfigEditor(m, g ? g.template : DEFAULT_TEMPLATE);
+
   // 自动同步开关与间隔输入联动
   const autoSel = m.querySelector('#g-auto-sync');
   const intInput = m.querySelector('#g-sync-interval');
@@ -1094,18 +1103,14 @@ window.editGroup = function (id) {
     let vars = {};
     const vt = m.querySelector('#g-vars').value.trim();
     if (vt) { try { vars = JSON.parse(vt); } catch { return toast('组变量 JSON 格式错误', 'err'); } }
-    // 可视化模式下先回写配置文本
-    if (VIZ.mode === 'viz' && VIZ.loaded) {
-      const ok = await vizRender(m);
-      if (!ok) return;
-    }
+    const template = await editor.read();
+    if (template === null) return;
     const payload = {
       name,
       description: m.querySelector('#g-desc').value,
       vars,
-      template: m.querySelector('#g-template').value,
+      template,
       template_id: m.querySelector('#g-template-id') ? (m.querySelector('#g-template-id').value || null) : null,
-      ip_traffic: m.querySelector('#g-ip-traffic').checked,
       auto_sync: m.querySelector('#g-auto-sync') ? m.querySelector('#g-auto-sync').value === '1' : false,
       sync_interval: m.querySelector('#g-sync-interval') ? Number(m.querySelector('#g-sync-interval').value || 15) : 15,
     };

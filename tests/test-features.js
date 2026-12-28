@@ -78,7 +78,10 @@ async function waitReady() {
     const tplGet = await api('GET', '/api/templates', undefined, auth);
     ok(tplGet.status === 200 && tplGet.json.some(t => t.id === tid), '模板列表可查');
 
-    const g1 = await api('POST', '/api/groups', { name: 'g1', description: '组1' }, auth);
+    const detail = await api('GET', '/api/templates/' + tid, undefined, auth);
+    ok(detail.status === 200 && detail.json.content === tpl.json.content, '模板详情返回保存的原文');
+    const g1 = await api('POST', '/api/groups', { name: 'g1', description: '组1', ip_traffic:false }, auth);
+    ok(g1.json.ip_traffic === true, '旧版关闭选项不再禁用 443 统计');
     const g2 = await api('POST', '/api/groups', { name: 'g2', description: '组2' }, auth);
     ok(g1.status === 201 && g2.status === 201, '创建两个分组');
 
@@ -102,6 +105,14 @@ async function waitReady() {
     }, auth);
     ok(s1.status === 201 && s2.status === 201, '创建两台探针服务器');
     const sid1 = s1.json.id, sid2 = s2.json.id;
+
+    const preview = await api('GET','/api/servers/' + sid1 + '/preview', undefined, auth);
+    ok(preview.status === 200 && preview.json.content.includes('backend hp_panel_dst443'), '独立模板预览自动添加 443 统计');
+    const stored = await api('GET','/api/templates/' + tid,undefined,auth);
+    ok(stored.json.content === detail.json.content,'预览不修改模板原文');
+    const imported = await api('PUT','/api/templates/' + tid,{content:preview.json.content},auth);
+    const reused = await api('GET','/api/servers/' + sid1 + '/preview',undefined,auth);
+    ok(imported.status === 200 && reused.json.content === preview.json.content, '复用已带统计的独立模板');
 
     const h0 = await api('GET', '/api/servers/' + sid1 + '/health', undefined, auth);
     ok(h0.status === 200 && h0.json.threshold === 2, '健康去抖接口可用，阈值=2', h0.json);
