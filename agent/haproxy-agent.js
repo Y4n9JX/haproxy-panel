@@ -26,7 +26,7 @@ const crypto = require('node:crypto');
 const net = require('node:net');
 const { execFile, execFileSync } = require('node:child_process');
 
-const AGENT_VERSION = '1.22.0';
+const AGENT_VERSION = '1.22.1';
 const HAP_PATH = 'agent/hap.js';
 const DEFAULT_STATE_DIR = '/etc/haproxy-panel';
 const POLL_INTERVAL_MS = 5000;
@@ -1351,10 +1351,16 @@ async function refreshHapWrapper() {
     for (const u of urls) {
       try {
         const txt = await httpGet(u, 30000);
-        if (txt.indexOf('hap-cli') === -1) continue;
+        if (!txt.includes('hap-cli') || /\bfs\.readSyncSync\(/.test(txt)) continue;
         const dir = path.dirname(process.argv[1] || __filename);
-        fs.writeFileSync(path.join(dir, 'hap.js'), txt, 'utf8');
-        fs.chmodSync(path.join(dir, 'hap.js'), 0o755);
+        const tmp = path.join(dir, 'hap.new.' + process.pid + '.js');
+        fs.writeFileSync(tmp, txt, { flag: 'wx', mode: 0o755 });
+        try {
+          execFileSync(process.execPath, ['--check', tmp], { stdio: 'ignore' });
+          fs.renameSync(tmp, path.join(dir, 'hap.js'));
+        } finally {
+          fs.rmSync(tmp, { force: true });
+        }
         const wrapper = '#!/bin/sh\n# HAProxy Panel Agent 管理命令\nexec /usr/bin/env node ' + path.join(dir, 'hap.js') + ' "$@"\n';
         fs.writeFileSync('/usr/local/bin/hap', wrapper, { mode: 0o755 });
         fs.chmodSync('/usr/local/bin/hap', 0o755);
@@ -1377,6 +1383,11 @@ async function selfUpdate() {
   catch (e) { err('自动更新检查失败: ' + e.message); return false; }
   if (!remote) { log('自动更新：无法获取远端版本，跳过'); return false; }
   if (cmpVer(remote.ver, AGENT_VERSION) <= 0) {
+    // Older hap update replaced only the agent and shell wrapper, leaving the broken CLI.
+    const cli = path.join(__dirname, 'hap.js');
+    if (fs.existsSync(cli) && /\bfs\.readSyncSync\(/.test(fs.readFileSync(cli, 'utf8'))) {
+      if (!await refreshHapWrapper()) err('hap 命令修复失败，下次更新检查时重试');
+    }
     log('自动更新：已是最新版本 (' + AGENT_VERSION + ')');
     return false;
   }

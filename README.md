@@ -188,6 +188,7 @@ backend be_tls_443_fallback
 ## 测试
 
 ```bash
+# 完整测试需 Python 3 标准库提供伪终端，运行面板和 Agent 无需 Python
 npm test
 # 或
 node tests/test-smoke.js

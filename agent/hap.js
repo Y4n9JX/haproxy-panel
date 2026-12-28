@@ -106,7 +106,7 @@ async function fetchRemoteAgent() {
     try {
       const r = await httpGet(u, 30000);
       const ver = parseVer(r.body);
-      if (r.status === 200 && ver && r.body.indexOf('haproxy-agent') !== -1) return { ver, content: r.body };
+      if (r.status === 200 && ver && r.body.indexOf('haproxy-agent') !== -1) return { ver, content: r.body, url: u };
     } catch (e) { /* 试下一个 */ }
   }
   return null;
@@ -169,7 +169,9 @@ async function cmdUpdate() {
   if (!remote) { fail('无法获取远端 agent（网络或 GitHub 不可达）'); return 1; }
   const cur = localVer();
   out('本地版本: ' + (cur || '未知') + ' | 远端版本: ' + remote.ver);
-  if (cur && cmpVer(remote.ver, cur) <= 0) {
+  const cmp = cur ? cmpVer(remote.ver, cur) : 1;
+  if (cmp >= 0) await refreshCli(remote.url);
+  if (cmp <= 0) {
     out('已是最新版本 (' + (cur || remote.ver) + ')，无需更新。');
     return 0;
   }
@@ -184,8 +186,6 @@ async function cmdUpdate() {
     fail('更新失败: ' + e.message);
     return 1;
   }
-  // 同步安装最新版 hap wrapper
-  try { installWrapper(); out('已刷新 hap 命令'); } catch (e) { out('刷新 hap 命令失败（不影响 agent）: ' + e.message); }
   if (systemctlExists() && unitExists()) {
     run('systemctl', ['restart', UNIT_NAME]);
     const act = svcActive();
@@ -199,9 +199,29 @@ async function cmdUpdate() {
 }
 
 // ---------- uninstall ----------
-function cmdUninstall(argv) {
+async function confirmUninstall() {
+  // The terminal handles line editing. Empty EOF cancels.
+  const rl = require('node:readline').createInterface({ input: process.stdin, terminal: false });
+  try {
+    process.stdout.write('确认卸载? 输入 yes 继续: ');
+    const answer = await new Promise((resolve, reject) => {
+      rl.once('line', resolve);
+      rl.once('close', () => resolve(''));
+      rl.once('error', reject);
+    });
+    return answer.trim().toLowerCase() === 'yes';
+  } finally {
+    rl.close();
+  }
+}
+
+async function cmdUninstall(argv) {
   const yes = argv.includes('--yes') || argv.includes('-y');
   if (!isRoot()) { fail('卸载需要 root 权限'); return 1; }
+  if (!/^[a-zA-Z0-9_.@-]+$/.test(UNIT_NAME) || /^haproxy(?:\.service)?$/.test(UNIT_NAME)) {
+    fail('无效的 Agent 服务名，已终止卸载。');
+    return 1;
+  }
   out('即将卸载 HAProxy 探针 Agent：');
   out('  - 停止并删除 systemd unit: ' + UNIT_NAME);
   out('  - 删除目录: ' + INSTALL_DIR);
@@ -211,27 +231,32 @@ function cmdUninstall(argv) {
   out('注意：不会修改 haproxy.cfg，也不会停止 haproxy 服务。');
   if (!yes) {
     if (!process.stdin.isTTY) { fail('非交互环境请加 --yes 确认'); return 1; }
-    process.stdout.write('确认卸载? 输入 yes 继续: ');
-    const buf = Buffer.alloc(64);
-    let n = 0;
-    try { n = fs.readSyncSync(0, buf, 0, 64, null); } catch (e) { n = 0; }
-    const ans = buf.slice(0, n).toString('utf8').trim().toLowerCase();
-    if (ans !== 'yes') { out('已取消。'); return 0; }
+    if (!await confirmUninstall()) { out('已取消。'); return 0; }
   }
-  if (systemctlExists() && unitExists()) {
-    run('systemctl', ['stop', UNIT_NAME]);
-    run('systemctl', ['disable', UNIT_NAME]);
+  if (unitExists()) {
+    for (const action of ['stop', 'disable']) {
+      const r = run('systemctl', [action, UNIT_NAME]);
+      if (r.status !== 0) {
+        fail('systemctl ' + action + ' 失败，已终止卸载并保留文件。' +
+          (r.error?.message || r.stderr?.trim() || ''));
+        return 1;
+      }
+    }
     run('systemctl', ['reset-failed', UNIT_NAME]);
     out('已停止并禁用服务');
+    fs.unlinkSync(UNIT_FILE);
+    out('已删除 systemd unit');
+    if (run('systemctl', ['daemon-reload']).status !== 0) {
+      fail('systemd 重新加载失败，已保留 Agent 目录和命令。');
+      return 1;
+    }
   }
-  try { if (fs.existsSync(UNIT_FILE)) { fs.unlinkSync(UNIT_FILE); out('已删除 systemd unit'); } } catch (e) { fail('删除 unit 失败: ' + e.message); }
-  if (systemctlExists()) run('systemctl', ['daemon-reload']);
-  for (const d of [INSTALL_DIR, STATE_DIR]) {
-    try {
-      if (fs.existsSync(d)) { fs.rmSync(d, { recursive: true, force: true }); out('已删除目录 ' + d); }
-    } catch (e) { fail('删除目录 ' + d + ' 失败: ' + e.message); }
+  for (const d of [STATE_DIR, INSTALL_DIR]) {
+    fs.rmSync(d, { recursive: true, force: true });
+    out('已删除目录 ' + d);
   }
-  try { if (fs.existsSync(HAP_BIN)) { fs.unlinkSync(HAP_BIN); out('已删除 ' + HAP_BIN); } } catch (e) { fail('删除 hap 命令失败: ' + e.message); }
+  fs.rmSync(HAP_BIN, { force: true });
+  out('已删除 ' + HAP_BIN);
   out('');
   out('卸载完成。haproxy 配置与服务未做任何改动。');
   out('如需重装，请到面板「分组」页复制安装命令。');
@@ -239,6 +264,23 @@ function cmdUninstall(argv) {
 }
 
 // ---------- wrapper 安装 ----------
+async function refreshCli(agentUrl) {
+  const res = await httpGet(agentUrl.replace(AGENT_PATH, 'agent/hap.js'));
+  if (res.status !== 200 || !res.body.includes('hap-cli') || /\bfs\.readSyncSync\(/.test(res.body)) {
+    throw new Error('下载 hap 命令失败，已保留本地版本');
+  }
+  const tmp = __filename + '.new.' + process.pid + '.js';
+  fs.writeFileSync(tmp, res.body, { flag: 'wx', mode: 0o755 });
+  try {
+    execFileSync(process.execPath, ['--check', tmp], { stdio: 'ignore' });
+    fs.renameSync(tmp, __filename);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  installWrapper();
+  out('已刷新 hap 命令');
+}
+
 function installWrapper() {
   const body = [
     '#!/bin/sh',
@@ -265,7 +307,7 @@ function cmdHelp() {
   out('示例:');
   out('  hap status');
   out('  hap update');
-  out('  hap uninstall --yes');
+  out('  hap uninstall       # 输入 yes 并回车确认，直接回车取消');
 }
 
 async function main() {

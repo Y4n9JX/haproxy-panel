@@ -163,15 +163,16 @@ reload 命令可用 `--service-name` 覆盖服务名；reload 失败同样会回
 
 ```bash
 hap status      # 查看 Agent 版本、systemd 运行状态、haproxy 是否安装及版本、探针密钥状态
-hap update      # 手动更新 Agent：GitHub sha -> main -> jsDelivr 三级兜底下载，备份 .bak.<ts>，重装 unit 并重启
-hap uninstall   # 卸载 Agent（需 --yes 确认）：删除 systemd unit、/opt/haproxy-panel、/etc/haproxy-panel、/usr/local/bin/hap
+hap update      # 手动更新 Agent：GitHub sha -> main -> jsDelivr 三级兜底下载，备份 .bak.<ts>，有新版本时重启 Agent
+hap uninstall   # 卸载 Agent（交互输入 yes 并回车确认）：删除 systemd unit、/opt/haproxy-panel、/etc/haproxy-panel、/usr/local/bin/hap
 hap version
 hap help
 ```
 
 要点：
 
-- `hap update` 会自动刷新 `/usr/local/bin/hap` wrapper，保证命令自身也是最新版
+- `hap update` 会同时刷新 `hap.js` 和 `/usr/local/bin/hap`，同版本也可以修复命令
+- `hap uninstall` 直接回车或输入其他内容会取消。非交互环境需要显式传入 `--yes` 或 `-y`，该选项会跳过确认。停止或禁用服务失败时保留文件并报错。
 - `hap uninstall` **不会**删除或修改 `haproxy.cfg`，**不会**停止 `haproxy.service`，**不会**碰 MySQL/MariaDB
 - Agent 自身的自动更新（每 30 分钟）仍照常工作，`hap update` 是手动立即更新的入口
 
